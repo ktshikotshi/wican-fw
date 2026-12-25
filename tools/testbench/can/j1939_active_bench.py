@@ -45,7 +45,7 @@ Legs:
   as found.
 
 Verdict: `J1939 ACTIVE PASS`. Run on the PC (IDF venv python; python-can):
-  python j1939_active_bench.py [host[:port]] [--pcan PCAN_USBBUS2]
+  python j1939_active_bench.py [host[:port]] [--pcan PCAN_USBBUS1]
         [--diag host:port] [--only a1,a2] [--logdir DIR]
 `--diag` is the DUT's J2534 TCP port (6809) as reachable from here; without
 it leg a7 is not run. `--only` runs chosen legs and says `J1939 ACTIVE
@@ -62,10 +62,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "lib"))
 import bench_bus  # noqa: E402
 import j1939_ref as J  # noqa: E402
-from pcbench import Actor, Bench, Dut, Run  # noqa: E402
+from pcbench import Actor, Bench, Dut, Run, restore_bus_and_store  # noqa: E402
 
 DUT_HOST = "localhost:8081"
-PCAN = "PCAN_USBBUS2"
+PCAN = os.environ.get("WICAN_PCAN_DUT", "PCAN_USBBUS1")
 DIAG = ""
 ONLY = []
 LOGDIR = tempfile.gettempdir()
@@ -109,10 +109,11 @@ ACTIVE_CFG = {"can_manager": {"enabled": True, "baud": "auto", "silent": False},
 # ---- the rig ---------------------------------------------------------------------
 
 def sim_ack_only(kbps):
+    """ECU sim v2 on the bus at `kbps` answering nothing, and off its K-line
+    and J1850 pins until the restore (bench_bus.sim_ack_only)."""
     if bus_kbps[0] == kbps:
         return
-    bench_bus.sim_set(bitrate=kbps, enabled=True)
-    bench_bus.sim_set(enabled=False)
+    bench_bus.sim_ack_only(kbps)
     bus_kbps[0] = kbps
 
 
@@ -441,13 +442,20 @@ def autopid_on_the_truck(leg):
     """autopid on, the truck as the current car. The stored car is an OBD-II
     car (the bench's): its rows fail on the truck's bus, the chip probes and
     finds nobody, then the listener's word counts (a device moved from a car
-    to a truck; up to a minute). Nothing to do when it is already so."""
+    to a truck; up to a minute). Nothing to do when it is already so.
+
+    The move is a power-on (Dut.cold_start; 2026-12-10, GitHub issue #1126):
+    the unit looks for the vehicle after a power-on only, and after a restart
+    it takes the car it identified, the bench's, as the car on the plug. With
+    a restart here the truck never became the current car (red on 2026-12-10
+    09:55: "the truck as the current car: not within 90 s")."""
     if dut.settings("autopid").get("enabled") and current_car().get("dialect") == "j1939":
         return
     truck.stop()
     start_truck(leg)
-    dut.restart({"autopid": {"enabled": True, "std_protocol": "0", "pause_mode": "requests_only",
-                             "dtc_enabled": True, "dtc_allow_clear": True}})
+    dut.cold_start({"autopid": {"enabled": True, "std_protocol": "0", "pause_mode": "requests_only",
+                                "dtc_enabled": True, "dtc_allow_clear": True}},
+                   f"{leg}: the unit moved from the car to the truck")
     t0 = time.time()
     e = wait_for("the truck as the current car", 90,
                  lambda: (lambda x: x if x.get("dialect") == "j1939" else None)(current_car()))
@@ -665,10 +673,19 @@ def main():
                                           "pause_mode", "dtc_enabled") if k in found[n]}
                                      for n in found}))
     print(f"as found: simulator {json.dumps(found_sim)}, current car {found_car}")
+    found_precan = bench_bus.sim_precan()
+    found_view = dut.store_view()
+    found_chip = dut.chip_store()
+    print(f"as found: the simulator's K-line and J1850 ECUs {json.dumps(found_precan)}, "
+          f"the vehicle store {json.dumps(found_view)}, the chip's stored protocol {found_chip}")
     dut.as_found()
 
     done = 0
     try:
+        # the unit off the bus before the bus becomes the truck's (shown on
+        # the EU truck stage, 2026-11-19: Dut.off_the_bus)
+        if dut.off_the_bus():
+            print("the unit polled or drove the bus as found: taken off it while it becomes the truck's")
         sim_ack_only(250)
         start_truck("pre")              # on the bus before the DUT boots
         cfg = dict(ACTIVE_CFG)
@@ -711,24 +728,18 @@ def main():
                 code, r = dut.api("/api/autopid/config", "PUT", found_cfg)
                 if code != 200:
                     raise Bench(f"PUT config back: {code} {r}")
-            now = {n: dut.settings(n) for n in found}
-            if now != found:
-                dut.restart(found)
-            if bench_bus.sim_get("ecu_sim") != found_sim:
-                bench_bus.sim_set(bitrate=found_sim["bitrate"], id_format=found_sim["id_format"],
-                                  enabled=True)
-                bench_bus.sim_set(enabled=found_sim["enabled"])
-            now = {n: dut.settings(n) for n in found}
-            run.check("restored_settings", now == found, "" if now == found else json.dumps(now)[:300])
-            sv = vehicles()
-            same_store = sorted(e["key"] for e in sv.get("vehicles", [])) == \
-                sorted(e["key"] for e in found_store.get("vehicles", [])) and sv.get("current") == found_car
-            run.check("restored_vehicle_store", same_store, "" if same_store else json.dumps(sv)[:300])
+            # the simulator first, the unit's last restart behind it
+            # (pcbench.restore_bus_and_store: until 2026-11-19 the unit was
+            # restarted first and could store protocol 2 for the bench car)
+            restore_bus_and_store(dut, run, found, found_sim, found_precan, found_view, found_chip)
             cfg = dut.get("/api/autopid/config")
             run.check("restored_tables", cfg == found_cfg,
                       "" if cfg == found_cfg else f"{len(cfg.get('pids', []))} pids now")
             sim_now = bench_bus.sim_get("ecu_sim")
-            run.check("restored_simulator", sim_now == found_sim, "" if sim_now == found_sim else json.dumps(sim_now))
+            precan_now = bench_bus.sim_precan()
+            run.check("restored_simulator", sim_now == found_sim and precan_now == found_precan,
+                      "" if sim_now == found_sim and precan_now == found_precan
+                      else json.dumps([sim_now, precan_now])[:400])
             code, f1 = dut.api("/api/faults")
             run.check("no_new_fault", f1 == faults0, json.dumps(f1)[:300])
             dut.reset_check(run, st0)

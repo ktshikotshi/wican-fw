@@ -29,8 +29,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import bench_ports  # noqa: E402  (COM ports by role, tools/testbench/detect_ports.py)
 import sim_net  # noqa: E402  (the simulator's own link on any LAN)
 
-from owon_psu import OwonPsu            # noqa: E402
+from bench_psu import open_psu          # noqa: E402  (ECU sim v2's OBD pin 16)
 from sleep_bench_test import PiHttp, mA  # noqa: E402
+from stored_settings import as_stored, bench_passkey  # noqa: E402
 
 sim_net.install()
 
@@ -52,7 +53,7 @@ class Rig:
 
     def __init__(self, args):
         self.args = args
-        self.psu = OwonPsu(args.psu_port)
+        self.psu = open_psu(args.psu_port)
         self.dut = PiHttp(args.bench_host, "auto")
         self.reboots = 0  # config reboots we caused (forensics budget)
         # the WiCAN console (2026-10-02): without it the 2026-10-01 runs could
@@ -457,13 +458,39 @@ def s_elm_monitor(rig):
             pass
 
 
+def _ble_on(rig):
+    """Bluetooth on for a scenario. Returns (changed, the passkey the unit
+    held). Since 2026-12-04 a unit refuses `enabled: true` with the factory
+    passkey ("Bluetooth needs a passkey of your own"), and its settings
+    answer hides the passkey, so the one it holds is read from the export.
+    The switch goes out with the bench's passkey when the unit holds the
+    factory one (lib/stored_settings.bench_passkey), as blesec and blehttp
+    do it."""
+    doc = rig.dut.get("/api/settings/ble_manager") or {}
+    as_stored(doc, "ble_manager",
+              lambda: rig.dut.get("/api/settings/backup", timeout_s=20))
+    held = doc.get("passkey")
+    changed = rig.put_settings("ble_manager",
+                               {"enabled": True, "passkey": bench_passkey(doc)})
+    return changed, held
+
+
+def _ble_off(rig, held):
+    """Bluetooth off again, with the passkey the unit held: `enabled: false`
+    with the factory passkey is a state the unit accepts."""
+    patch = {"enabled": False}
+    if held not in (None, ""):
+        patch["passkey"] = held
+    rig.put_settings("ble_manager", patch)
+
+
 def s_ble_client(rig):
     rc, _ = rig.pi("python3 -c \"import sys; sys.path.append("
                    "'/home/meatpi/.local/lib/python3.11/site-packages');"
                    " import bleak\"")
     if rc != 0:
         raise SkipScenario("bleak not importable on the Pi")
-    rig.put_settings("ble_manager", {"enabled": True})
+    _, held = _ble_on(rig)
     script = (
         "import sys,asyncio\n"
         "sys.path.append('/home/meatpi/.local/lib/python3.11/"
@@ -489,7 +516,7 @@ def s_ble_client(rig):
         sleep_cycle(rig, "ble_client", offline_ok=True)
     finally:
         rig.pi("pkill -f sleep_ble.py 2>/dev/null; true")
-        rig.put_settings("ble_manager", {"enabled": False})
+        _ble_off(rig, held)
 
 
 def s_wg_soak(rig):
@@ -547,7 +574,12 @@ def _soak_sh(rig, script, up_args=""):
     path = (Path(__file__).resolve().parents[1] / "vpn" / script).as_posix()
     p = subprocess.run([bash, "-c", f"{env}bash '{path}' {up_args}"],
                        capture_output=True, text=True, timeout=420)
-    return p.returncode, (p.stdout + p.stderr)[-2000:]
+    # without grep's own warnings about the scripts' patterns: on 2026-12-12
+    # they filled the whole tail and the skip said nothing of the leg that
+    # had failed
+    out = "\n".join(line for line in (p.stdout + p.stderr).splitlines()
+                    if "grep: warning:" not in line)
+    return p.returncode, out[-2000:]
 
 
 def s_wg_betty_soak(rig):
@@ -574,6 +606,12 @@ def s_wg_betty_soak(rig):
         # --wipe also disables/blanks the DUT's vpn config, without it
         # the DUT keeps dialing the (now dead) betty endpoint forever
         _soak_sh(rig, "wg_public_soak.sh", "down --wipe")
+        # `down` submits and returns while the DUT reboots, as `up` does. The
+        # next scenario's first request must not meet that restart
+        # (2026-12-12: ts_betty_soak was skipped within a second, and the
+        # PUT of kitchen_sink behind it got no answer)
+        time.sleep(8)
+        rig.dut.wait_up(120)
 
 
 def s_ts_betty_soak(rig):
@@ -581,7 +619,13 @@ def s_ts_betty_soak(rig):
     soak. `up` also runs the register/tailnet/tunnel legs itself."""
     rc, out = _soak_sh(rig, "ts_public_soak.sh", "up")
     if rc != 0:
-        raise SkipScenario(f"betty TS up failed: {out[-200:]}")
+        # an `up` whose legs failed leaves the rig up and the DUT joined:
+        # `down` puts the DUT's settings back (and does no harm when `up`
+        # never got that far), then the DUT restarts
+        _soak_sh(rig, "ts_public_soak.sh", "down")
+        time.sleep(8)
+        rig.dut.wait_up(120)
+        raise SkipScenario(f"betty TS up failed: {out[-300:]}")
     try:
         st = rig.dut.get("/api/vpn") or {}
         assert st.get("state") == "connected", f"TS not connected: {st}"
@@ -732,10 +776,10 @@ def s_periodic_critical(rig):
 
 def _sim_rxlog_new(since_seq, want_id="7DF"):
     """Frames the ECU sim sniffed since seq (the DUT's own requests are
-    id 7DF). The sim rides the PC's Ethernet at 192.168.8.1."""
+    id 7DF). The sim's REST rides its USB network link (sim_net finds it)."""
     import urllib.request
     with urllib.request.urlopen(
-            "http://192.168.8.1/api/ecu/rxlog", timeout=5) as r:
+            sim_net.sim_url() + "/api/ecu/rxlog", timeout=5) as r:
         d = json.loads(r.read().decode())
     frames = [f for f in d.get("frames", [])
               if f.get("seq", 0) > since_seq
@@ -848,9 +892,38 @@ def s_bootloop_guard(rig):
             "unexpected_resets") == 0, "counter did not clear"
 
 
+def aim_dut_voltage(rig, want, first, within=0.03):
+    """Set the supply so that the DUT's OWN reading is `want`: the guard and
+    the critical floor judge by that reading, and it is not the supply's
+    set-point (it differs by unit and by supply). Until 2026-12-03 the
+    scenario set 12.05 V and trusted the DUT to read about 11.98 V; the unit
+    on the bench that day read 12.10 to 12.11 V there, on the guard's gate
+    (`volts < 12.10`), and the guard never tripped. Returns the set-point."""
+    v_set = first
+    got = None
+    for _ in range(4):
+        rig.psu.set_voltage(v_set)
+        time.sleep(8)  # the battery monitor reads every 3 s
+        reads = []
+        for _ in range(3):
+            b = rig.dut.get("/api/battery") or {}
+            if b.get("voltage") is not None:
+                reads.append(b["voltage"])
+            time.sleep(1.5)
+        assert reads, "the DUT's own voltage reading is unreachable"
+        got = statistics.mean(reads)
+        if abs(got - want) <= within:
+            print(f"  supply at {v_set:.2f} V: the DUT itself reads {got:.2f} V")
+            return v_set
+        v_set = round(v_set - (got - want), 2)
+    raise AssertionError(f"the DUT's own reading could not be brought to "
+                         f"{want:.2f} V (it reads {got:.2f} V)")
+
+
 def _bootloop_guard_body(rig):
-    rig.psu.set_voltage(12.05)  # DUT reads ~11.98: < 12.10 guard gate,
-    time.sleep(4)               # > 11.90 critical floor
+    # the DUT's own reading in the middle between the critical floor
+    # (11.90 V) and the guard's gate (12.10 V)
+    v_guard = aim_dut_voltage(rig, 12.00, 12.05)
 
     def count():
         h = rig.dut.get("/api/restart/history") or {}
@@ -870,9 +943,9 @@ def _bootloop_guard_body(rig):
     c0 = count()
     assert c0 >= 0, "restart history unreachable"
     awake_a = statistics.mean(rig.psu.sample_current(4))
-    starts_whole(rig, awake_a, 12.05)
+    starts_whole(rig, awake_a, v_guard)
     print(f"  unexpected_resets={c0}, awake {mA(awake_a)}; "
-          f"injecting panics at 12.05 V")
+          f"injecting panics at {v_guard:.2f} V")
     tries = 0
     while count() < 3 and tries < 5:
         tries += 1
@@ -909,7 +982,7 @@ def _bootloop_guard_body(rig):
     assert awake is not None, "no wake on voltage recovery"
     st = rig.dut.wait_up(120)
     assert st, "DUT unreachable after guard wake"
-    back_to_awake(rig, awake_a, 12.05)
+    back_to_awake(rig, awake_a, v_guard)
     hist = rig.dut.get("/api/restart/history") or {}
     newest = (hist.get("records") or [{}])[0]
     assert newest.get("planned_reason") == "power_wake", newest
@@ -991,14 +1064,14 @@ def s_j2534_on(rig):
 def s_ble_idle_on(rig):
     """BLE platform on (ble_manager + the BLE channels) with NO central:
     advertising at entry. ble_client covers the connected case."""
-    changed = rig.put_settings("ble_manager", {"enabled": True})
+    changed, held = _ble_on(rig)
     try:
         st = rig.dut.get("/api/ble") or {}
         assert st.get("enabled"), f"BLE not enabled: {st}"
         sleep_cycle(rig, "ble_idle_on", offline_ok=True)
     finally:
         if changed:
-            rig.put_settings("ble_manager", {"enabled": False})
+            _ble_off(rig, held)
 
 
 def s_destinations(rig):
@@ -1144,11 +1217,29 @@ def main():
     ap.add_argument("--only", default="",
                     help="comma-separated scenario keys")
     args = ap.parse_args()
-    args.psu_port = bench_ports.resolve(args.psu_port, "psu", "COM2016")
     args.elm_port = bench_ports.resolve(args.elm_port, "ch342_obd", "COM6")
     only = {k.strip() for k in args.only.split(",") if k.strip()}
 
     rig = Rig(args)
+    # The bench AP's levers go through its daemon on the Pi, which the Pi's
+    # boot does not start. Without it wifi_ghost fails as the LAST scenario
+    # (2026-12-03: 115 minutes into the run) and recover() cannot cycle the
+    # AP, so the question is asked before anything runs.
+    if (not only or "wifi_ghost" in only) and rig.bench_ap_active():
+        rc, out = rig.bench_ap("ap")
+        if rc != 0:
+            rig.console_pause()
+            rig.psu.close()
+            print("the bench AP serves, but its daemon on the Pi does not answer "
+                  f"({out[-100:]}).\nStart it well before the run (the start resets "
+                  "the AP once), then wait until `ap` says `stations: 1`:\n"
+                  f"  ssh {args.bench_host} 'setsid nohup python3 "
+                  "~/wican/tools/testbench/pi/bench_ap_daemon.py >/dev/null 2>&1 "
+                  "</dev/null &'\n"
+                  f"  ssh {args.bench_host} 'python3 "
+                  "~/wican/tools/testbench/pi/bench_ap_cli.py ap'")
+            print("SLEEP MATRIX NOT RUN")
+            return 2
     rig.psu.set_voltage(V_AWAKE)
     rig.psu.output(True)
     assert rig.dut.wait_up(120), "DUT offline at suite start"

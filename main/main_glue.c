@@ -9,6 +9,7 @@
 
 #include "esp_attr.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -17,8 +18,11 @@
 
 #include "api_http.h"
 #include "autopid.h"
+#include "battery_monitor.h"
 #include "ble_manager.h"
 #include "button_manager.h"
+#include "can_manager.h"
+#include "car_gps.h"
 #include "cmdline_manager.h"
 #include "data_logger.h"
 #include "cherylink.h"
@@ -26,9 +30,13 @@
 #include "filesystem.h"
 #include "fw_update.h"
 #include "ha_webhooks.h"
+#include "http_server_manager.h"
 #include "led_manager.h"
+#include "obd_chip.h"
 #include "ota_manager.h"
 #include "restart_tracker.h"
+#include "script_engine.h"
+#include "sleep_manager.h"
 #include "usb_acm_cli.h"
 #include "espnetlink_link.h"
 #include "wifi_manager.h"
@@ -37,6 +45,7 @@
 
 #include "main_factory.h"
 #include "main_glue.h"
+#include "main_seclog.h"
 
 /** Composition glue: SD mount events flip filesystem's /sd backend. */
 static void on_sd_event(bool mounted)
@@ -88,6 +97,10 @@ static void on_ota_event(ota_manager_state_t state)
     {
         led_manager_clear(LED_MANAGER_PRIO_CRITICAL);
     }
+
+    /* the session's one listener: an image taken or refused is also an
+       entry of the security log */
+    main_seclog_ota(state);
 }
 
 void main_glue_wire_ota_led(void)
@@ -116,37 +129,6 @@ static void on_ble_cli_line(const char *line)
 void main_glue_wire_ble_cli(void)
 {
     ble_manager_set_cli_handler(on_ble_cli_line);
-}
-
-/** Composition glue: the ESPNetLink dongle's GPS fixes (usb_acm_cli's
- *  console poll, or espnetlink_link's HTTP poll over the dongle's AP / USB
- *  link) become first-class autopid parameters, so a fix reaches HA
- *  (autopid_data), the data_logger, the dashboard and event rules with no
- *  per-consumer GPS code. Only a live fix is published; the last known
- *  position persists in autopid's cache. Poll-task context: non-blocking. */
-static void gps_to_autopid(const usb_acm_gps_t *g)
-{
-    if (g == NULL || !g->valid)
-    {
-        return;
-    }
-
-    autopid_publish_external("gps_latitude",   "\xC2\xB0", g->latitude);
-    autopid_publish_external("gps_longitude",  "\xC2\xB0", g->longitude);
-    autopid_publish_external("gps_altitude",   "m",        g->altitude_m);
-    autopid_publish_external("gps_speed",      "km/h",     g->speed_kmph);
-    autopid_publish_external("gps_heading",    "\xC2\xB0", g->heading_deg);
-    autopid_publish_external("gps_satellites", "",
-                             (double)g->satellites);
-}
-
-void main_glue_wire_gps(void)
-{
-    usb_acm_cli_set_gps_sink(gps_to_autopid);
-    espnetlink_link_set_gps_sink(gps_to_autopid);
-    /* /api/gps (usb_acm_cli's route) serves the HTTP-polled fix when the
-       console has none: the WiFi-modem topology has no console at all */
-    usb_acm_cli_set_gps_fallback(espnetlink_link_gps_get);
 }
 
 /** The USB connector summary for GET /api/status (2026-10-13): the web UI's
@@ -247,21 +229,77 @@ void main_glue_wire_vehicle_status(void)
     dev_status_manager_set_vehicle_provider(vehicle_summary);
 }
 
-/** Composition glue: autopid samples -> the logger's params stream
- *  (gated by data_logger's autopid_log setting; both components stay
- *  ignorant of each other). */
-/* fork: autopid has ONE sink; chain the logger and cherylink (both only
- * push to their own queues/rings, so the poller never blocks) */
-static void glue_autopid_sink(const char *name, const char *unit,
-                              double value, bool changed)
+/** AutoPID's one value sink, to both who read every sample: the logger
+ *  and car_gps (2026-12-02: the GPS_* values make the car's own fix; it
+ *  ignores every other name at once). AutoPID's tasks: neither blocks. */
+static void autopid_values_out(const char *name, const char *unit,
+                               double value, bool changed)
 {
     data_logger_autopid_sink(name, unit, value, changed);
+    car_gps_value(name, unit, value, changed);
+    /* fork: CheryLink engine (pushes to its own ring, never blocks) */
     cherylink_autopid_sink(name, unit, value, changed);
 }
 
+/** Composition glue: autopid samples -> the logger's params stream
+ *  (gated by data_logger's autopid_log setting; both components stay
+ *  ignorant of each other) and car_gps. */
 void main_glue_wire_autopid_logger(void)
 {
-    autopid_set_value_sink(glue_autopid_sink);
+    autopid_set_value_sink(autopid_values_out);
+}
+
+/** Composition glue: the unit's battery voltage -> the logger's params
+ *  stream as `device.batt_voltage` (2026-11-22, store and forward: the
+ *  Home Assistant integration fills the device's Battery Voltage sensor
+ *  from it, which stayed flat across a drive). One sample every
+ *  BATT_LOG_PERIOD_S, the number the status push carries (two decimals);
+ *  the logger's `autopid_log` gate decides: `all` takes every sample,
+ *  `changed` one that moved BATT_LOG_STEP_V since the last one it took.
+ *  esp_timer task: a cached reading and a ring push, nothing blocks. */
+#define BATT_LOG_PERIOD_S 10
+#define BATT_LOG_STEP_V   0.05f
+
+static esp_timer_handle_t s_batt_log_timer;
+
+static void batt_log_tick(void *arg)
+{
+    static float s_last = -1000.0f;
+    float volts = 0;
+
+    (void)arg;
+
+    if (battery_monitor_voltage(&volts) != ESP_OK)
+    {
+        return; /* no reading yet */
+    }
+
+    float moved = volts - s_last;
+    bool changed = moved >= BATT_LOG_STEP_V || moved <= -BATT_LOG_STEP_V;
+
+    if (changed)
+    {
+        s_last = volts;
+    }
+
+    data_logger_device_sink("batt_voltage",
+                            (double)((int)(volts * 100)) / 100.0, changed);
+}
+
+void main_glue_wire_battery_logger(void)
+{
+    const esp_timer_create_args_t args =
+    {
+        .callback = batt_log_tick,
+        .name = "batt_log",
+    };
+
+    if (s_batt_log_timer == NULL &&
+        esp_timer_create(&args, &s_batt_log_timer) == ESP_OK)
+    {
+        (void)esp_timer_start_periodic(s_batt_log_timer,
+                                       BATT_LOG_PERIOD_S * 1000000ULL);
+    }
 }
 
 /* ---- button CONFIG MODE (meatpi 2026-07-19, legacy config_mode.c) -----------
@@ -340,9 +378,81 @@ static void on_button_longpress(void)
         s_cfgmode_stack, &s_cfgmode_tcb);
 }
 
+/* ---- Bluetooth pairing: the button and the LED (2026-12-05, the EU
+ * cybersecurity list) ----------------------------------------------------------
+ * A new phone pairs only while the pairing window is open (ble_manager,
+ * README "The pairing window"). A short press of the button opens it, as
+ * the page's button does: the hand on the device is the owner's. While an
+ * opening with an end is on, however it began, the LED breathes blue in
+ * the status slot (free until now): the sign that the press was taken. */
+
+static void on_pairing_window(bool open)
+{
+    static const led_manager_state_t PAIRING =
+        { .mode = LED_MANAGER_BREATHE, .r = 0, .g = 0, .b = 255 };
+
+    if (open)
+    {
+        led_manager_set(LED_MANAGER_PRIO_STATUS, &PAIRING);
+    }
+    else
+    {
+        led_manager_clear(LED_MANAGER_PRIO_STATUS);
+    }
+}
+
+static void on_button_press(void)
+{
+    static const char *TAG = "main";
+
+    if (ble_manager_pairing_open(BLE_MANAGER_PAIRING_BY_BUTTON, NULL, NULL) != ESP_OK)
+    {
+        ESP_LOGI(TAG, "button press: Bluetooth is off, there is no pairing to "
+                      "open");
+    }
+}
+
+void main_glue_wire_pairing(void)
+{
+    ble_manager_set_pairing_cb(on_pairing_window);
+}
+
+/* ---- HTTPS (2026-12-05): the names in the unit's own certificate -------------
+ * The certificate is made once, at the first start of the HTTPS server, so
+ * these are the names of that moment: the unit's name (it never changes),
+ * the same name as the home network resolves it, and the access point's
+ * address as stored then. A browser warns about a certificate that nobody
+ * vouches for whatever name it holds; the names serve a client that pins
+ * the certificate and checks the name too. */
+void main_glue_wire_https(void)
+{
+    static const char *TAG = "main";
+    char name[40];
+    char local[48];
+    char ap[20] = "";
+    const char *alt[3];
+    size_t count = 0;
+
+    snprintf(name, sizeof(name), "wican_%s", dev_status_manager_device_id());
+    snprintf(local, sizeof(local), "%s.local", name);
+    alt[count++] = local;
+    alt[count++] = name;
+
+    if (wifi_manager_get_ap_ip(ap, sizeof(ap)) == ESP_OK && ap[0] != '\0')
+    {
+        alt[count++] = ap;
+    }
+
+    if (http_server_manager_set_tls_names(name, alt, count) != ESP_OK)
+    {
+        ESP_LOGW(TAG, "https: the certificate's names were not taken");
+    }
+}
+
 void main_glue_wire_button(void)
 {
     button_manager_set_longpress_cb(on_button_longpress);
+    button_manager_set_press_cb(on_button_press);
 }
 
 /* ---- firmware updates (2026-10-18, internal/TASK_fw_update.md) ----------------
@@ -493,7 +603,52 @@ void main_glue_wire_fw_update(void)
     (void)ha_webhooks_set_fw_provider(fwu_ha_provider);
 }
 
+/* the web route's two resets: the plain one, and the full one that also
+   drops the backup key and has the next start remove the SD card's logs
+   and backup copies (main_factory.h) */
+static esp_err_t factory_reset_fn(bool full)
+{
+    return full ? main_factory_reset_full() : main_factory_reset();
+}
+
 void main_glue_wire_factory_reset(void)
 {
-    (void)api_http_set_factory_reset(main_factory_reset);
+    (void)api_http_set_factory_reset(factory_reset_fn);
+}
+
+/* ---- no restart while the OBD chip's firmware or an ECU is written ---------------- */
+
+static const char *restart_hold(void)
+{
+    if (obd_chip_kept_for_update())
+    {
+        return "the OBD chip's firmware is being updated";
+    }
+
+    /* a script past its flash_commit() is writing an ECU (2026-11-27) */
+    return script_engine_busy_reason();
+}
+
+void main_glue_wire_restart_hold(void)
+{
+    restart_tracker_set_hold(restart_hold);
+}
+
+/* ---- the script engine's ECU flash lock reaches the rest of the device ------------ */
+
+/* GET, HEAD and OPTIONS change nothing: the script engine is asked about
+   the rest (it refuses them while a script is past its flash_commit()) */
+static bool flash_lock_http_gate(int method, const char *uri)
+{
+    bool read_only = method == HTTP_GET || method == HTTP_HEAD ||
+                     method == HTTP_OPTIONS;
+
+    return script_engine_http_allowed(read_only, uri);
+}
+
+void main_glue_wire_flash_lock(void)
+{
+    can_manager_set_tx_gate(script_engine_tx_allowed);
+    (void)http_server_manager_set_lock_gate(flash_lock_http_gate);
+    sleep_manager_set_busy_check(script_engine_busy_reason);
 }

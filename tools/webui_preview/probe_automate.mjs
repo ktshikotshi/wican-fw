@@ -37,6 +37,13 @@ const check = (n, ok) => { console.log((ok ? "PASS " : "FAIL ") + n); if (!ok) p
   check("advanced rows sorted below essentials (HA card)",
     haKeys.indexOf("url") > haKeys.indexOf("data_mode") && haKeys.indexOf("manual_override") > haKeys.indexOf("interval_s"));
   check("no stray null in webhook stats", !/\bnull\b/.test(haCard.textContent));
+  /* rev + rev_sum (2026-11-14, settings in the reply to a push): the revision Home Assistant gave the webhook
+     settings is written by its registration or its reply, never by a person. The card shows no row for either;
+     the values stay in the object the card stages, so a save sends them back unchanged */
+  const haSchema = Object.keys(w.__mockSettings.ha_webhooks.schema.properties);
+  check("HA card: the schema has rev and rev_sum, the card has no row for them (" + haKeys.join(",") + ")",
+    haSchema.includes("rev") && haSchema.includes("rev_sum") &&
+    !haKeys.includes("rev") && !haKeys.includes("rev_sum") && haKeys.includes("interval_s") && haKeys.includes("cli"));
   const pollingRows = [...cards[0].querySelectorAll(".frow[data-key]")];
   const visible = pollingRows.filter((r) => r.style.display !== "none").map((r) => r.dataset.key);
   check("polling essentials only (" + visible.join(",") + ")",
@@ -44,12 +51,28 @@ const check = (n, ok) => { console.log((ok ? "PASS " : "FAIL ") + n); if (!ok) p
   const allPollingKeys = pollingRows.map((r) => r.dataset.key);
   check("PID-group / vehicle keys are NOT on the Polling card",
     !["std_enabled", "std_init", "std_protocol", "custom_init", "specific_init", "vehicle"].some((k) => allPollingKeys.includes(k)));
+  /* 2026-12-11 (GitHub issue #1109): the car's-bus filters read by the CAN interface are one setting, behind
+     "Show advanced". The two settings of the OBD chip listening on a second bus (components pull request 21,
+     not taken) are not on the page */
+  const fvc = cards[0].querySelector('.frow[data-key="filters_via_can"]');
+  check("\"Read main-bus filters with the CAN interface\" is on the card behind Show advanced, and no park setting",
+    !!fvc && !visible.includes("filters_via_can") && /Read main-bus filters with the CAN interface/.test(fvc.textContent) &&
+    !allPollingKeys.some((k) => /^park_/.test(k)));
   check("pause threshold is the 3-way choice (sleep voltage / custom / never)",
     [...cards[0].querySelectorAll("select option")].some((o) => /sleep voltage/.test(o.textContent)) &&
     !!cards[0].querySelector('input[type="range"][min="12"][max="14.5"][step="0.1"]'));
   const stdProto = d().querySelector('.frow[data-key="std_protocol"]');
   check("std protocol/init rows head the Standard PIDs pane", !!stdProto && !cards[0].contains(stdProto) &&
     !!d().querySelector('.frow[data-key="std_init"]') && !!d().querySelector('.frow[data-key="std_enabled"]'));
+  /* the protocol a person may pin (2026-11-12): the five pre-CAN ones beside the four CAN
+     ones, each with its name and its ELM number, the K-line ones with their init */
+  const protoOpts = stdProto ? [...stdProto.querySelectorAll("select option")].map((o) => o.value + "=" + o.textContent.trim()) : [];
+  check("std protocol: Automatic and the nine legislated protocols, named (" + protoOpts.length + " options)",
+    protoOpts.length === 10 && protoOpts.map((o) => o.split("=")[0]).join("") === "0123456789" &&
+    /^1=SAE J1850 PWM.*protocol 1/.test(protoOpts[1]) && /^2=SAE J1850 VPW.*protocol 2/.test(protoOpts[2]) &&
+    /^3=ISO 9141-2, K-line with 5 baud init \(protocol 3\)$/.test(protoOpts[3]) && /^4=ISO 14230-4 KWP.*5 baud init.*protocol 4/.test(protoOpts[4]) &&
+    /^5=ISO 14230-4 KWP.*fast init.*protocol 5/.test(protoOpts[5]) && /^6=CAN 11-bit 500 kbit\/s/.test(protoOpts[6]) && /^9=CAN 29-bit 250 kbit\/s/.test(protoOpts[9]));
+  check("std protocol: no raw number left as an option's text", protoOpts.every((o) => !/^(\d)=$/.test(o)));
   check("no per-card 'Submit to apply' badges", ![...d().querySelectorAll(".chip")].some((c) => /Submit to apply/.test(c.textContent)));
   check("live badge present", d().body.textContent.includes("Applies live"));
   /* parameters are collapsible: hidden by default, caret expands */
@@ -62,7 +85,7 @@ const check = (n, ok) => { console.log((ok ? "PASS " : "FAIL ") + n); if (!ok) p
   await expandAll();
   check("expression column present after expand", !!d().querySelector('input[placeholder="(B3*256+B4)/4"]'));
   check("unit column present after expand", !!d().querySelector('input[placeholder="rpm"]'));
-  check("destinations cycle in seconds", d().body.textContent.includes("Every (s)"));
+  check("destinations cycle in seconds (the Every column, 2026-11-08)", !!d().querySelector(".dest-hdr") && /Every/.test(d().querySelector(".dest-hdr").textContent) && /Status/.test(d().querySelector(".dest-hdr").textContent));
   check("destinations enable switch + type select", (() => {
     const dest = cards.find((c) => /destinations/i.test((c.querySelector("h3") || {}).textContent));
     return dest && dest.querySelectorAll(".switch").length >= 2 && dest.querySelectorAll("select").length >= 3 &&
@@ -112,9 +135,10 @@ const check = (n, ok) => { console.log((ok ? "PASS " : "FAIL ") + n); if (!ok) p
      profile dialog; picking only stages (no PUT until Apply) */
   const segBtns = [...d().querySelectorAll(".seg button")];
   check("four parameter tabs", segBtns.length >= 4 && segBtns.some((b) => b.textContent === "Custom PIDs"));
-  check("tab order Standard->Vehicle->Custom->Raw",
-    JSON.stringify(segBtns.slice(0, 4).map((b) => b.textContent)) ===
-    JSON.stringify(["Standard PIDs", "Vehicle Specific", "Custom PIDs", "Raw Config"]));
+  /* Groups between Custom and Raw since 2026-12-03 (probe_groups.mjs) */
+  check("tab order Standard->Vehicle->Custom->Groups->Raw",
+    JSON.stringify(segBtns.slice(0, 5).map((b) => b.textContent)) ===
+    JSON.stringify(["Standard PIDs", "Vehicle Specific", "Custom PIDs", "Groups", "Raw Config"]));
   const vehBtn = segBtns.find((b) => b.textContent === "Vehicle Specific");
   vehBtn.click();
   await sleep(400);
@@ -247,6 +271,34 @@ const check = (n, ok) => { console.log((ok ? "PASS " : "FAIL ") + n); if (!ok) p
     check("custom PIDs survived the import", cust.includes("OilTemp"));
     check("RX Hdr column present on custom tab", !!d().querySelector('input[placeholder="7E8"]'));
   }
+  /* Store and forward (2026-11-06): one switch on the HA card stages the
+     data_logger keys the backfill needs; the mock's defaults are off. Runs
+     after the vehicle flow (it stages another document; the navigation
+     guard's Discard below clears both) and judges through the page's own
+     surfaces: the row's chips and the Submit button's count and title. */
+  {
+    const haCard2 = [...d().querySelectorAll(".section")].find((c) => /Home Assistant/.test((c.querySelector("h3") || {}).textContent));
+    const sfRow = haCard2 && haCard2.querySelector('.frow[data-sf="1"]');
+    check("Store and forward row on the HA card", !!sfRow && /Store and forward/.test(sfRow.textContent));
+    const sfInput = sfRow && sfRow.querySelector(".switch input");
+    /* textContent glues the pieces ("forwardOffLogs"): read the switch's own label */
+    const swText = () => ((sfRow.querySelector(".swl") || {}).textContent || "").trim();
+    check("store and forward reads Off on the mock's defaults (sqlite, autopid_log off)",
+      !!sfInput && !sfInput.checked && swText() === "Off" && /Not read yet/.test(sfRow.textContent));
+    const countOf = () => { const m = /Submit Changes \((\d+)\)/.exec(d().querySelector("#submitlabel").textContent); return m ? Number(m[1]) : 0; };
+    const before = countOf();
+    if (sfInput) { sfInput.click(); await sleep(200); }
+    check("switching it on stages the Logger document (Submit count +1, title names Logger)",
+      countOf() === before + 1 && /Logger/.test(d().querySelector("#submitbtn").title));
+    check("the chip then reads Logging every sample as jsonl", /Logging every sample as jsonl/.test(sfRow.textContent));
+    /* Ali, 2026-11-06 evening: no network rule; with the VPN enabled (the
+       mock's vpn_manager is) the row warns that the pull runs over mobile data */
+    check("with the VPN enabled the row warns that the pull runs over mobile data too",
+      /VPN on: pulls over mobile data too/.test(sfRow.textContent) && /220 KB per parameter/.test(sfRow.textContent));
+    if (sfInput) { sfInput.click(); await sleep(200); }
+    check("switching it off reads Off again and keeps the document staged", swText() === "Off" && countOf() === before + 1);
+    check("the VPN warning goes with the switch", !/VPN on/.test(sfRow.textContent));
+  }
   if (errs.length) { console.log('errors so far:'); errs.forEach(e=>console.log('  '+e)); }
   /* rules page: the veh flow staged settings, so the unsaved-changes
      guard modal appears on navigation: choose Discard (authentic UX) */
@@ -267,6 +319,53 @@ const check = (n, ok) => { console.log((ok ? "PASS " : "FAIL ") + n); if (!ok) p
   const m2 = (d().querySelector("#modal-root") || {}).textContent || "";
   /* 2026-09-17: the plain-language builder (Trigger / Only if / Then) replaced the When/Do/With JSON modal */
   check("rule builder modal (Trigger/Only if/Then)", /Trigger/.test(m2) && /Only if/.test(m2) && /Then/.test(m2) && !/With/.test(m2));
+  /* Store and forward without a usable card (Ali, 2026-11-06): the switch is
+     disabled and the chip says why; a second page load per SD scene */
+  for (const [scene, words] of [["absent", /no sd card inserted/i], ["exfat", /not readable/i], ["failed", /not answering/i]]) {
+    const errs2 = [];
+    const vc2 = new VirtualConsole();
+    vc2.on("jsdomError", (e) => errs2.push(e.message));
+    const dom2 = new JSDOM(html, {
+      runScripts: "dangerously", url: "http://wican.local/#/automate/homeassistant",
+      pretendToBeVisual: true, virtualConsole: vc2,
+      beforeParse(w2) {
+        w2.__mockPreset = { sd: scene };
+        w2.matchMedia = () => ({ matches: false, addListener() {}, addEventListener() {} });
+        w2.scrollTo = () => {}; w2.HTMLCanvasElement.prototype.getContext = () => null;
+      },
+    });
+    await sleep(1200);
+    const row2 = dom2.window.document.querySelector('.frow[data-sf="1"]');
+    const inp2 = row2 && row2.querySelector(".switch input");
+    check("store and forward switch disabled with the SD scene " + scene,
+      !!inp2 && inp2.disabled && /Unavailable/.test(row2.textContent) && words.test(row2.textContent));
+    check("the exfat scene offers the format link, the others do not",
+      (scene === "exfat") === !!(row2 && row2.querySelector(".sd-fmt-link")));
+    if (errs2.length) { console.log("JS errors (sd " + scene + "):"); errs2.forEach((e) => console.log("  " + e)); process.exitCode = 1; }
+    dom2.window.close();
+  }
+  /* the warning needs the VPN setting: a page load with it off and the
+     logger on shows the chips without it */
+  {
+    const errs3 = [];
+    const vc3 = new VirtualConsole();
+    vc3.on("jsdomError", (e) => errs3.push(e.message));
+    const dom3 = new JSDOM(html, {
+      runScripts: "dangerously", url: "http://wican.local/#/automate/homeassistant",
+      pretendToBeVisual: true, virtualConsole: vc3,
+      beforeParse(w3) {
+        w3.__mockPreset = { vpnManager: { enabled: false }, logger: { enabled: true, format: "jsonl", autopid_log: "all" } };
+        w3.matchMedia = () => ({ matches: false, addListener() {}, addEventListener() {} });
+        w3.scrollTo = () => {}; w3.HTMLCanvasElement.prototype.getContext = () => null;
+      },
+    });
+    await sleep(1200);
+    const row3 = dom3.window.document.querySelector('.frow[data-sf="1"]');
+    check("with the VPN disabled the row carries no VPN warning (the logger on)",
+      !!row3 && /Logging every sample as jsonl/.test(row3.textContent) && !/VPN on/.test(row3.textContent));
+    if (errs3.length) { console.log("JS errors (vpn off):"); errs3.forEach((e) => console.log("  " + e)); process.exitCode = 1; }
+    dom3.window.close();
+  }
   if (errs.length) { console.log("JS errors:"); errs.forEach((e) => console.log("  " + e)); process.exitCode = 1; }
   console.log(process.exitCode ? "PROBE FAIL" : "PROBE PASS");
   process.exit(process.exitCode || 0);

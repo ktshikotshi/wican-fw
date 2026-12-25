@@ -18,8 +18,10 @@ on:
       - '.github/workflows/fork-build.yml'
 
 env:
-  # meatpi-components main at the time the patch was written (2026-11-02)
-  MEATPI_COMPONENTS_REF: 061e257fc5038a589a4232ff35d7df66766ac5f2
+  # meatpi-components tag v6.0.0p-beta.19 (2026-12-18), matching the
+  # upstream dev-v6 merge of 6.0.0-beta.19 (tools/release.json: components
+  # are tagged like the source)
+  MEATPI_COMPONENTS_REF: 0ce17c9b0f3cb0e546e54877ab30890394f34b0b
 
 jobs:
   build:

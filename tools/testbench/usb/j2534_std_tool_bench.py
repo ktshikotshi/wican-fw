@@ -6,8 +6,8 @@ because the device took an ISO15765 message's data as the bare payload while SAE
 J2534-1 (and every tool) puts the 4-byte CAN id first and the pad flag on each
 message. The Windows DLL copies PASSTHRU_MSGs verbatim, so a tool's bytes can be
 replayed byte-exact over the wire protocol; the real DLL + udsoncan run too when
-the 32-bit Python is present. PCAN_USBBUS2 is the witness on the bus; the ECU
-simulator answers 7E0 (and 7E1) with UDS and 7DF with OBD-II.
+the 32-bit Python is present. PCAN_USBBUS1 is the witness on the bus; the ECU
+simulator answers 7E0 (and 7E2) with UDS and 7DF with OBD-II.
 
 Legs (one planned restart to configure, one to restore):
   C  configure: j2534 on with allow_lan, autopid's groups paused
@@ -18,7 +18,7 @@ Legs (one planned restart to configure, one to restore):
   M  multi-frame: 22 F1 90 -> START_OF_MESSAGE (0x02, data 00 00 07 E8) then the
      17-byte VIN behind 62 F1 90, the id first
   P  padding per message: tx_flags 0 -> 7E0 dlc 3 [02 10 03], still answered
-  E  two ECUs on one channel: a second FLOW_CONTROL filter 7E1/7E9 answers too, a
+  E  two ECUs on one channel: a second FLOW_CONTROL filter 7E2/7EA answers too, a
      long request to an id without a session is ERR_NO_FLOW_CONTROL, STOP_FILTER
      closes the session (its long request refused after), the first ECU still works
   F  functional addressing (the filters cleared first: a flow-control session
@@ -26,15 +26,17 @@ Legs (one planned restart to configure, one to restore):
      nothing is delivered; with a PASS filter on 7E8 the answer 41 00 comes back
      as an ISO15765 message with the id
   G  no content gate (2026-10-27): 34 .. behind the id is forwarded (ACK
-     NOERROR) and /api/j2534 reflash_seen counts it; ISO15765_ADDR_TYPE ->
-     ERR_INVALID_MSG
+     NOERROR) and /api/j2534 reflash_seen counts it; ISO15765_ADDR_TYPE with no
+     filter for it goes out as one frame led by the address extension (it was
+     ERR_INVALID_MSG until 2026-11-19; the stage for extended addressing is
+     j2534ext), and with the id alone it is ERR_INVALID_MSG
   D  the installed wican_j2534.dll driven by udsoncan under the 32-bit Python
      (--py32; skipped with a note when that interpreter is absent)
   X  restore: settings as found, only the planned restarts, no new E lines
 
 usage (PC, PCAN wired, the tunnel of ports 80 and 6809 to the DUT):
   python j2534_std_tool_bench.py --dut localhost:18081 --j2534 localhost:18534
-       [--pcan PCAN_USBBUS2] [--py32 C:\\Users\\Ali\\idf_tmp\\py32\\python.exe]
+       [--pcan PCAN_USBBUS1] [--py32 C:\\Users\\Ali\\idf_tmp\\py32\\python.exe]
 """
 import argparse
 import json
@@ -179,21 +181,25 @@ def leg_p(c, ch, pcan):
 
 
 def leg_e(c, ch):
+    # The second ECU is 7E2 / 7EA, the one every profile of the simulator has
+    # (its `ecus` list). Until 2026-11-18 the leg asked 7E1 / 7E9, which only
+    # the shipped default profile answers: with the bench's MEB profile
+    # active, E2 was red from 2026-11-16 on.
     print("== E: two ECUs on one channel", flush=True)
-    st, fid2, _ = fc_filter(c, ch, 0x7E9, 0x7E1)
-    check("E1 a second FLOW_CONTROL filter 7E1/7E9 accepted", st == 0 and fid2, (hex(st), fid2))
-    ack, got = write_collect(c, ch, struct.pack(">I", 0x7E1) + b"\x10\x03", b.TX_PAD, 1.0)
-    check("E2 10 03 to 7E1 answered from 7E9", ack == 0 and any(d[:6] == b"\x00\x00\x07\xE9\x50\x03" for d in replies(got)),
+    st, fid2, _ = fc_filter(c, ch, 0x7EA, 0x7E2)
+    check("E1 a second FLOW_CONTROL filter 7E2/7EA accepted", st == 0 and fid2, (hex(st), fid2))
+    ack, got = write_collect(c, ch, struct.pack(">I", 0x7E2) + b"\x10\x03", b.TX_PAD, 1.0)
+    check("E2 10 03 to 7E2 answered from 7EA", ack == 0 and any(d[:6] == b"\x00\x00\x07\xEA\x50\x03" for d in replies(got)),
           [hexs(d) for d in replies(got)][:2])
     ack, got = write_collect(c, ch, struct.pack(">I", 0x7E0) + b"\x10\x03", b.TX_PAD, 1.0)
     check("E3 the first ECU still answers", ack == 0 and any(d[:6] == b"\x00\x00\x07\xE8\x50\x03" for d in replies(got)),
           [hexs(d) for d in replies(got)][:2])
-    long_req = struct.pack(">I", 0x7E2) + b"\x2E\xF1\x90" + VIN
+    long_req = struct.pack(">I", 0x7E3) + b"\x2E\xF1\x90" + VIN
     ack, got = write_collect(c, ch, long_req, b.TX_PAD, 0.5)
     check("E4 a 20-byte request to an id without a session is ERR_NO_FLOW_CONTROL", ack == ERR_NO_FLOW_CONTROL, ack)
     st, _, _ = c.call(STOP_FILTER, ch, struct.pack("<I", fid2))
-    ack, got = write_collect(c, ch, struct.pack(">I", 0x7E1) + b"\x2E\xF1\x90" + VIN, b.TX_PAD, 0.5)
-    check("E5 STOP_FILTER closes 7E1's session: its long request is refused", st == 0 and ack == ERR_NO_FLOW_CONTROL, (hex(st), ack))
+    ack, got = write_collect(c, ch, struct.pack(">I", 0x7E2) + b"\x2E\xF1\x90" + VIN, b.TX_PAD, 0.5)
+    check("E5 STOP_FILTER closes 7E2's session: its long request is refused", st == 0 and ack == ERR_NO_FLOW_CONTROL, (hex(st), ack))
 
 
 def leg_f(c, ch):
@@ -212,8 +218,8 @@ def leg_f(c, ch):
     c.call(STOP_FILTER, ch, struct.pack("<I", pid))
 
 
-def leg_g(c, ch, dut=None):
-    print("== G: no content gate (2026-10-27) and the unsupported flag", flush=True)
+def leg_g(c, ch, pcan, dut=None):
+    print("== G: no content gate (2026-10-27), extended addressing without a filter, the id alone", flush=True)
     # leg F cleared the filters: the 8-byte request is multi-frame and needs
     # its ISO-TP session again (the old gate answered before that check)
     st, _, _ = fc_filter(c, ch, 0x7E8, 0x7E0)
@@ -223,8 +229,15 @@ def leg_g(c, ch, dut=None):
     seen1 = ((dut.get("/api/j2534") or {}).get("reflash_seen") if dut else None)
     check("G1 34 RequestDownload behind the id is forwarded (ACK NOERROR; the reflash gate refused it until 2026-10-27)", ack == 0, ack)
     check("G1b /api/j2534 reflash_seen counted it", seen0 is not None and seen1 == seen0 + 1, (seen0, seen1))
+    # ISO15765_ADDR_TYPE was ERR_INVALID_MSG until 2026-11-19. With no extended-addressing filter for this id and
+    # address extension the message goes out as one frame, like a functional request (.\test.ps1 j2534ext is the
+    # stage for the rest); the flag with the id alone has no room for the address extension.
+    pcan.clear()
     ack, got = write_collect(c, ch, struct.pack(">I", 0x7E0) + b"\xF1\x10\x03", b.TX_PAD | TX_ADDR_TYPE, 0.3)
-    check("G2 ISO15765_ADDR_TYPE -> ERR_INVALID_MSG", ack == ERR_INVALID_MSG, ack)
+    check("G2 ISO15765_ADDR_TYPE: [00 00 07 E0][F1][10 03] goes out as ONE frame led by the address extension, F1 02 10 03 AA AA AA AA",
+          ack == 0 and pcan.saw(0x7E0, "f1021003aaaaaaaa", 1.0), (ack, pcan.seen.get(0x7E0, [])[:2]))
+    ack, got = write_collect(c, ch, struct.pack(">I", 0x7E0), b.TX_PAD | TX_ADDR_TYPE, 0.3)
+    check("G2b ISO15765_ADDR_TYPE with the id alone -> ERR_INVALID_MSG", ack == ERR_INVALID_MSG, ack)
     ack, got = write_collect(c, ch, struct.pack(">I", 0x7E0), b.TX_PAD, 0.3)
     check("G3 the id alone -> ERR_INVALID_MSG", ack == ERR_INVALID_MSG, ack)
 
@@ -255,7 +268,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--dut", default="localhost:18081")
     ap.add_argument("--j2534", default="localhost:18534")
-    ap.add_argument("--pcan", default="PCAN_USBBUS2")
+    ap.add_argument("--pcan", default="PCAN_USBBUS1")
     ap.add_argument("--py32", default=r"C:\Users\Ali\idf_tmp\py32\python.exe")
     ap.add_argument("--dll", default=None, help="a wican_j2534.dll to drive instead of the installed one")
     a = ap.parse_args()
@@ -318,7 +331,7 @@ def main():
         leg_p(c, ch, pcan)
         leg_e(c, ch)
         leg_f(c, ch)
-        leg_g(c, ch, dut)
+        leg_g(c, ch, pcan, dut)
         c.call(b.DISCONNECT, channel=ch)
         c.call(b.CLOSE)
         c.s.close()

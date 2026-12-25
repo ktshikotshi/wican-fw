@@ -14,6 +14,11 @@ Steps / checks:
   3. within OBSERVE s: >= 2 posts at the receiver; the first carries
      status.device_id == /api/info device_id and NO autopid_data;
      GET /api/webhook shows status "ok" + success_count >= 1
+  3b. what the integration asks next, its history catch-up: GET
+     /api/logger/export and /api/logger/gpx on a device whose params stream
+     is not jsonl or csv (every device without Store and forward) answer 400
+     and leave no W line of the HTTP server in the log ring (2026-11-14;
+     skipped when the DUT logs jsonl or csv)
   4. restore autopid to what it was (one more planned reboot when it was on),
      DELETE /api/webhook -> 204
 
@@ -34,6 +39,8 @@ Verdict line: HA WEBHOOK GATE PASS / FAIL.
 import argparse
 import http.server
 import json
+import os
+import re
 import socket
 import subprocess
 import sys
@@ -41,6 +48,9 @@ import threading
 import time
 import urllib.error
 import urllib.request
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib"))
+import bench_login  # noqa: E402,F401  (a unit that asks for its admin password)
 
 fails = []
 
@@ -99,6 +109,21 @@ def wait_up(deadline_s=150):
     return None
 
 
+def httpd_w_lines():
+    """The W lines of the HTTP server in the log ring (what a refused request
+    used to leave: `httpd_txrx: httpd_resp_send_err: ...` and `httpd_uri: uri
+    handler execution failed`)."""
+    code, ring = api("/api/logs/ring", timeout=15)
+    if code != 200 or not isinstance(ring, str):
+        return set()
+    out = set()
+    for ln in ring.splitlines():
+        ln = re.sub(r"\x1b\[[0-9;]*m", "", ln)
+        if ln.startswith("W (") and (") httpd_txrx:" in ln or ") httpd_uri:" in ln):
+            out.add(ln)
+    return out
+
+
 def set_autopid_enabled(want):
     """PUT the full autopid document with `enabled` changed + submit (reboot)."""
     code, ap = api("/api/settings/autopid")
@@ -124,16 +149,33 @@ def set_autopid_enabled(want):
 
 # ---- receiver ------------------------------------------------------------------
 
+# One thread per connection and a read timeout (2026-12-01): until then one
+# client that connected and sent nothing, or half a request (a unit whose
+# radios stopped under a push), held the only thread for ever; the unit's
+# pushes then failed and the bench's own reads came back empty, which read
+# as "0 posts". POST /__hold {"s": N} makes it answer every push whose
+# status says `sleeping` N seconds late (a Home Assistant that is slow at
+# the moment the unit goes to sleep); 0 ends that.
 RECEIVER_SRC = r'''
 import http.server, json, sys, time
 PORT = int(sys.argv[1])
 posts = []
+hold = {"s": 0.0}
 class H(http.server.BaseHTTPRequestHandler):
+    timeout = 20
     def do_POST(self):
         n = int(self.headers.get("Content-Length", 0))
-        posts.append({"t": time.strftime("%H:%M:%S"), "path": self.path,
-                      "body": self.rfile.read(n).decode("utf-8", "replace")})
-        self.send_response(204); self.end_headers()
+        body = self.rfile.read(n).decode("utf-8", "replace")
+        if self.path == "/__hold":
+            hold["s"] = float(json.loads(body or "{}").get("s", 0))
+        else:
+            posts.append({"t": time.strftime("%H:%M:%S"), "path": self.path, "body": body})
+            if hold["s"] > 0 and '"sleeping"' in body:
+                time.sleep(hold["s"])
+        try:
+            self.send_response(204); self.end_headers()
+        except OSError:
+            pass
     def do_GET(self):
         payload = json.dumps(posts).encode()
         self.send_response(200)
@@ -142,7 +184,7 @@ class H(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
     def log_message(self, *a): pass
-http.server.HTTPServer(("0.0.0.0", PORT), H).serve_forever()
+http.server.ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
 '''
 
 _posts = []
@@ -222,11 +264,17 @@ def stop_receiver(args):
 
 
 def received(dump_url):
+    return fetch(dump_url) or []
+
+
+def fetch(dump_url):
+    """The receiver's posts (the JSON bodies), or None when it did not
+    answer: a bench that must tell "no posts" from "no receiver" asks here."""
     try:
         with urllib.request.urlopen(dump_url, timeout=6) as r:
             arr = json.loads(r.read().decode())
     except Exception:
-        return []
+        return None
     out = []
     for p in arr:
         body = p.get("body", "").strip()
@@ -325,6 +373,29 @@ def main():
         check("GET /api/webhook status=ok + success_count>=1",
               wh.get("status") == "ok" and wh.get("success_count", 0) >= 1,
               f"status={wh.get('status')} n={wh.get('success_count')}")
+
+        # 3b) what the integration asks next (its history catch-up, at every
+        # start and every reconnect): the log export. A device without Store
+        # and forward logs sqlite, so the answer is 400: an expected answer,
+        # which must cost no log line (two W lines of httpd per request
+        # until 2026-11-14).
+        code, dl = api("/api/settings/data_logger")
+        fmt = dl.get("format") if code == 200 and isinstance(dl, dict) else None
+        if fmt in ("jsonl", "csv"):
+            print(f"SKIP: the export's 400 (the params stream is {fmt} on this DUT)")
+        else:
+            before = httpd_w_lines()
+            c1, b1 = api("/api/logger/export?stream=params&since=0:0&limit=1")
+            c2, b2 = api("/api/logger/gpx")
+            time.sleep(1.5)
+            new = httpd_w_lines() - before
+            check("the log export and the GPX track answer 400 on a stream that "
+                  "is not jsonl or csv",
+                  c1 == 400 and c2 == 400 and "not jsonl or csv" in str(b1)
+                  and "not jsonl or csv" in str(b2),
+                  f"format={fmt} export={c1} gpx={c2} body={str(b1)[:40]!r}")
+            check("that answer costs no httpd W line", not new,
+                  " | ".join(sorted(new))[:220])
     except Exception as e:  # noqa: BLE001 - the verdict line must still print
         check(f"bench step raised {type(e).__name__}", False, str(e)[:120])
     finally:

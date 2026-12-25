@@ -193,6 +193,40 @@ async function openCard(preset) {
     p.close();
   }
 
+  /* ---- a download refused for its signature (2026-12-04) ---- */
+  {
+    const { p, card } = await openCard({ fw: "bad_signature" });
+    const j = card.querySelector(".fwu-job");
+    check("bad_signature: the last attempt says the image is not signed by MeatPi, with the device's sentence", !!j && /Last attempt: .*the downloaded image is not signed by MeatPi \(this firmware's signature is not valid\)/.test(j.textContent), j && j.textContent);
+    check("bad_signature: no Cancel on a job that ended", !card.querySelector(".fwu-cancel"));
+    p.close();
+  }
+
+  /* ---- the stored release list address is plain http (2026-12-04) ---- */
+  {
+    const { p, card } = await openCard({ fw: "not_https" });
+    const r = card.querySelector(".fwu-reason");
+    check("not_https: the WiCAN row says the address is plain http and what to do", !!r && /plain http/.test(r.textContent) && /https only/.test(r.textContent) && /Set an https address/.test(r.textContent), r && r.textContent);
+    check("not_https: nothing is offered to install", !card.querySelector(".fwu-update") && !card.querySelector(".fwu-retry"));
+    check("not_https: the check line names the failed check", /check failed/.test(card.textContent) && /not_https/.test(card.textContent));
+    p.close();
+  }
+
+  /* ---- the update server's certificate was refused (2026-12-08): the check
+     line says which "no" it was, in words, not the device's code ---- */
+  for (const [word, says] of [
+    ["cert_expired", "the update server's certificate has expired, or WiCAN's clock runs ahead"],
+    ["cert_future", "the update server's certificate is not valid yet by WiCAN's clock"],
+    ["cert_name", "the update server's certificate is for another name"],
+    ["cert_untrusted", "the update server's certificate is not signed by an authority WiCAN trusts"],
+    ["cert", "the update server's certificate was not accepted"]]) {
+    const { p, card } = await openCard({ fw: word });
+    const line = [...card.querySelectorAll("*")].map((e) => e.children.length ? "" : e.textContent).find((t) => /check failed/.test(t)) || "";
+    check(word + ": the check line reads `check failed ... (" + says + ")`", line.includes("(" + says + ")") && !line.includes("(" + word + ")"), line);
+    check(word + ": nothing is offered to install", !card.querySelector(".fwu-update") && !card.querySelector(".fwu-retry"));
+    p.close();
+  }
+
   /* ---- a withdrawn installed release ---- */
   {
     const { p, card } = await openCard({ fw: "yanked" });
@@ -216,7 +250,9 @@ async function openCard(preset) {
     const sel = rows.find((r) => (r.querySelector("label") || {}).textContent === "Release channel");
     const opts = sel ? [...sel.querySelectorAll("option")].map((o) => o.textContent) : [];
     check("settings: the channel enum is worded", opts.includes("Stable") && opts.includes("Beta (release candidates)") && opts.includes("Alfa (every test build)"), opts);
-    check("settings: base_url and cert_set are advanced (hidden until Show advanced)", !labels.includes("Release list address") && !!p.btn(p.$("#fwu-card"), "Show advanced"));
+    /* an advanced row is in the form and not shown: the display counts, not the presence */
+    const hidden = (l) => { const r = rows.find((x) => (x.querySelector("label") || {}).textContent === l); return !!r && r.style.display === "none"; };
+    check("settings: base_url and cert_set are advanced (hidden until Show advanced)", hidden("Release list address") && hidden("Certificate set for the release list") && !hidden("Release channel") && !!p.btn(p.$("#fwu-card"), "Show advanced"));
     p.close();
   }
 

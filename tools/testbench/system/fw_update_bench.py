@@ -13,16 +13,36 @@ tunnel (--dut localhost:18081, test.ps1 opens it; the WebSocket console
 /ws/cli rides the same port: the `cli <-> ws_cli` bridge of the canonical
 bench settings), rpi001 serving the release list and the images over HTTPS
 with the bench CA (actors/fw_server.py as a transient unit on --port 8446;
---plain = http when the server certificate does not cover --pi-ip). No PSU,
-no PCAN, no serial console. Images: A = the current build (tools/fw_bin.py:
-the DUT must run it, the bench refuses otherwise), B / B2 / BETA / W = copies
-of A with a patched version or project name (lib/fw_image.py).
+the server certificate has to cover --pi-ip: there is no plain http way
+since 2026-12-04, the firmware asks nothing over one). No PSU, no PCAN, no
+serial console. Images: A = the build the legs run on, B / B2 / BETA / W =
+copies of A with a patched version or project name (lib/fw_image.py).
+
+Since 2026-12-08 every build names the release key, and a firmware that
+names a key takes a release from the list only with a signature it trusts,
+whatever developer mode says. The release key signs releases and nothing
+else, so the bench signs its files with the bench PC's own key and A is the
+build that trusts it (`.\\build.ps1 -BenchKey`, build_signed\\; tools/fw_sign.py
+bench-key). The unit runs the plain build as found (--image-plain, build\\):
+f0 puts A on it (an upload without a signature, developer mode on: the plain
+build knows the release key alone), the close puts the plain build back as
+an upload signed with the bench key, and developer mode as found. A unit
+found on A already stays on A. An image A that names no key of this PC is
+refused when the unit checks signatures.
+
+The legs themselves run with developer mode off, as a customer's unit does:
+every file they serve or upload is signed, and a start with developer mode
+on rewrites the security log's file (12 KB, twice when the record gets its
+time), which f3's count of the first boot's flash writes took for the
+update's on the first run (69 where the bound is 32).
 
 Legs:
   f0  preflight + setup: GET /api/fw_update 200, the registry headroom, the
-      DUT runs the local build; the bench CA as cert set `fwbench`, the
-      fw_update settings staged (base_url, cert_set, channel alfa) and
-      submitted (a restart); the images patched and uploaded, the server up
+      DUT runs the local build (the plain one, or A); A put on the unit when
+      it runs the plain one; the bench CA as cert set `fwbench`, the
+      fw_update settings staged (base_url, cert_set, channel alfa, developer
+      mode off) and submitted (a restart); the images patched, signed and
+      uploaded, the server up
   f1  nothing newer: available false, up_to_date; the second check hits the
       ETag (304 at the server, etag_hit on the device); no flash write per check
   f2  B offered: the target, the summary and the date, the notes proxied
@@ -49,13 +69,21 @@ Legs:
   f11 the legacy push: A multipart on /upload/ota.bin, the device back on A
   f12 mutual exclusion: a slowed install running, an upload answers 409, the
       abort leaves /api/ota/status idle
-  close: the settings as found, the cert set deleted, the server stopped, no
-      unexpected reset beyond the three asked for, no E line of the own tags,
-      the fw_update task's stack headroom, the heap floor
+  f13 https only (2026-12-04): a release whose image address is http is not
+      offered and cannot be installed by name; a plain http release list
+      address is kept as typed (the setting takes it, two restarts), the
+      status names it (`not_https`), a check asks nothing, an install is
+      refused 409, and a plain http server that serves the very list on
+      that address saw no request; back on https the check works again
+  close: no unexpected reset beyond the three asked for; the plain build back
+      (when f0 took the unit off it), the settings as found, the cert set
+      deleted, the server stopped, no E line of the own tags, the fw_update
+      task's stack headroom, the heap floor
 
   python tools/testbench/system/fw_update_bench.py [--dut localhost:18081]
       [--dut-ip 10.42.1.194] [--pi rpi001] [--pi-ip 10.42.1.1] [--port 8446]
-      [--plain] [--cellular] [--only f1,f2] [--logdir DIR]
+      [--image build_signed] [--image-plain build]
+      [--cellular] [--only f1,f2] [--logdir DIR]
 
 Prints `FW UPDATE PASS` (or `FW UPDATE PARTIAL PASS (legs: ...)`).
 """
@@ -74,18 +102,20 @@ import uuid
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "lib"))
 sys.path.insert(0, os.path.join(HERE, "..", ".."))
+import fw_bin  # noqa: E402
 import fw_image  # noqa: E402
+import fw_sign  # noqa: E402
 import pcbench  # noqa: E402
 from ssh_channel import SshChannel  # noqa: E402
 from wsmin import OP_TEXT, WS  # noqa: E402
 
 OWN_TAGS = ("fw_update", "ota_manager", "http_client_manager", "api_http")
-LEGS = ["f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f10", "f11", "f12"]
+LEGS = ["f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f10", "f11", "f12", "f13"]
 OPT_IN = ["f9"]
 VER_B, VER_B2, VER_BETA, VER_W = "6.1.0-alfa.90", "6.1.0-alfa.91", "6.1.0-beta.90", "6.1.0-alfa.95"
 MD5_FAKE = "0123456789abcdef0123456789abcdef"
 PI_ROOT = "/home/meatpi/wican-http/fw"
-SETTINGS_KEYS = ("enabled", "channel", "check_interval_h", "base_url", "cert_set")
+SETTINGS_KEYS = ("enabled", "channel", "check_interval_h", "base_url", "cert_set", "developer_mode")
 
 
 def raw(base, path, method="GET", data=None, ctype="application/octet-stream", timeout=120):
@@ -114,13 +144,14 @@ def main():
     ap.add_argument("--pi", default="rpi001")
     ap.add_argument("--pi-ip", default="10.42.1.1", help="the Pi as the DUT reaches it")
     ap.add_argument("--port", type=int, default=8446)
-    ap.add_argument("--plain", action="store_true", help="serve over http (no bench CA)")
     ap.add_argument("--tls-dir", default="/home/meatpi/wican-tls-fwbench",
                     help="the server certificate for --pi-ip signed by the bench CA (falls back to ~/wican-tls)")
     ap.add_argument("--cellular", action="store_true", help="run f9 (the DUT on a mobile uplink)")
     ap.add_argument("--only", default="")
     ap.add_argument("--logdir", default="")
-    ap.add_argument("--image", default="", help="image A (default: tools/fw_bin.py)")
+    ap.add_argument("--image", default="", help="image A, the build that trusts the bench key (default: build_signed)")
+    ap.add_argument("--image-plain", default="", help="the plain build, which the unit runs as found and gets back "
+                                                      "(default: build)")
     a = ap.parse_args()
 
     only = [x.strip() for x in a.only.split(",") if x.strip()]
@@ -139,7 +170,7 @@ def main():
     dut = pcbench.Dut(hostport, own_tags=OWN_TAGS, tasks=("fw_update",))
     base = dut.base
     pi = SshChannel(a.pi)
-    scheme = "http" if a.plain else "https"
+    scheme = "https"   # and nothing else: the firmware asks nothing over plain http (leg f13)
     base_url = "%s://%s:%d/" % (scheme, a.pi_ip, a.port)
 
     def save(name, text):
@@ -205,6 +236,19 @@ def main():
     # ---- the device -----------------------------------------------------------------------
     def fwu():
         return dut.get("/api/fw_update")
+
+    def seclog(since=0):
+        """the security log's change records from number `since` on, oldest first, as
+        (event, way, detail); None on a firmware without the log (before 2026-12-04)"""
+        code, sl = dut.api("/api/security/log?class=change", timeout=15)
+        if code != 200 or not isinstance(sl, dict):
+            return None
+        evs = sorted(sl.get("events") or [], key=lambda e: e.get("seq", 0))
+        return [(e.get("event"), e.get("via"), e.get("detail")) for e in evs if e.get("seq", 0) >= since]
+
+    def seclog_next():
+        code, sl = dut.api("/api/security/log?limit=1", timeout=15)
+        return sl.get("next_seq", 0) if code == 200 and isinstance(sl, dict) else 0
 
     def check(wait=40):
         """POST check, then wait for the check's result."""
@@ -379,10 +423,43 @@ def main():
         st = dut.get("/api/status")
         return (st.get("health", {}).get("flash") or {}).get("writes")
 
+    # ---- the two builds (2026-12-08) --------------------------------------------------------
+    def runs(data):
+        """the unit runs this build (lib/fw_image.py elf_id: a patched copy is its build)"""
+        return dut.get("/api/restart/history").get("elf_sha") == fw_image.elf_id(data)
+
+    def taken(data, what):
+        """an upload that must be taken: the answer, the restart, and the image settled, so
+        the next image's crashes are not counted against this one"""
+        b0 = dut.boot_count()
+        code, txt = raw(base, "/api/ota/upload", "POST", data, "application/octet-stream", 600)
+        if code != 200 or '"ok":true' not in txt.replace(" ", ""):
+            raise pcbench.Bench("%s was not taken: HTTP %s %s" % (what, code, txt[:200]))
+        wait_boot(b0)
+        if cli_available():
+            cli("restart_tracker --settle", "OK", 15)
+            cli("fwupdate confirm", "OK", 15)
+
+    def quiet_since(before):
+        """(no reset nobody asked for since the status @before, the status now). An update
+        between two builds can start the restart history anew: then the count is since that"""
+        now = dut.get("/api/status")
+        anew = now.get("boot_count", 0) < before.get("boot_count", 0)
+        return now.get("unexpected_resets") == (0 if anew else before.get("unexpected_resets")), now
+
+    plain = {}    # "data", "signed": the plain build, when f0 took the unit off it
+
+    def plain_back():
+        """the plain build back on a unit that f0 took off it: an upload signed with the bench
+        key, which the build it runs (A or a copy of A) trusts whatever developer mode says"""
+        if plain and not runs(plain["data"]):
+            taken(plain["signed"], "the plain build, signed with the bench key")
+
     found = {}
     exit_code = 1
     st0 = None
     server_up = False
+    plain_up = False
     cert_uploaded = False
     restored = False
     try:
@@ -399,14 +476,35 @@ def main():
         for k in ("settings", "cmdline", "http_routes"):
             if k in caps:
                 run.metric("caps_%s" % k, "%s/%s" % (caps[k].get("used"), caps[k].get("cap")))
-        a_path = a.image or subprocess.check_output([sys.executable, os.path.join(HERE, "..", "..", "fw_bin.py")],
-                                                    text=True).strip()
+        try:
+            a_path = fw_bin.resolve(a.image or "build_signed")
+            p_path = fw_bin.resolve(a.image_plain or "build")
+        except FileNotFoundError as e:
+            raise pcbench.Bench("%s (.\\build.ps1 and .\\build.ps1 -BenchKey)" % e)
         with open(a_path, "rb") as f:
             a_data = f.read()
+        with open(p_path, "rb") as f:
+            p_data = f.read()
         a_info = fw_image.info(a_data)
-        run.check("f0_dut_runs_the_local_build", inf.get("fw_version") == a_info["version"],
-                  "DUT %s, build %s (%s)" % (inf.get("fw_version"), a_info["version"], a_path))
-        if inf.get("fw_version") != a_info["version"]:
+        # the key the bench signs with: the bench PC's own, which image A has to trust
+        key = None
+        marks = sorted({m.group(1).decode().lower() for m in fw_sign.MARK.finditer(a_data)})
+        if marks:
+            key = fw_sign.bench_key_path()
+            if not os.path.isfile(key) or [fw_sign.key_digest(key)] != marks:
+                raise pcbench.Bench("image A (%s) trusts the bench key %s, which is not this PC's: .\\build.ps1 -BenchKey"
+                                    % (a_path, ", ".join(marks)))
+        elif dut.get("/api/ota/status").get("signing"):
+            raise pcbench.Bench("the unit takes a release from the list only when it is signed, and image A (%s) names "
+                                "no key of this PC: A is the build that trusts the bench key (.\\build.ps1 -BenchKey, "
+                                "--image build_signed)" % a_path)
+        on_a = runs(a_data)
+        on_plain = not on_a and bool(key) and p_data != a_data and not fw_sign.MARK.search(p_data) and runs(p_data)
+        run.check("f0_dut_runs_the_local_build", inf.get("fw_version") == a_info["version"] and (on_a or on_plain),
+                  "DUT %s, image A %s (%s), the unit runs %s"
+                  % (inf.get("fw_version"), a_info["version"], a_path,
+                     "A" if on_a else "the plain build (%s)" % p_path if on_plain else "neither A nor the plain build"))
+        if inf.get("fw_version") != a_info["version"] or not (on_a or on_plain):
             raise pcbench.Bench("flash the DUT with this build first (python tools/fw_bin.py)")
         run.check("f0_info_carries_build_and_layout", bool(inf.get("fw_build")) and len(inf.get("layout_md5", "")) == 32,
                   json.dumps({k: inf.get(k) for k in ("fw_build", "layout_md5", "partition")}))
@@ -424,36 +522,78 @@ def main():
                                      base_url="https://raw.githubusercontent.com/meatpiHQ/meatpi-devices/main/")
         found["partition"] = inf.get("partition")
         run.metric("image_a_size", a_info["size"], "B")
-        # the images
+        run.metric("developer_mode_as_found", found["settings"].get("developer_mode"))
+        # the images: what the server and the upload routes send is the signed file, when
+        # the bench signs (the list's size and sha256 are that file's)
         tmp = tempfile.mkdtemp(prefix="fwbench_img_")
+
+        def signed(src, name):
+            if not key:
+                return src
+            out = os.path.join(tmp, name)
+            try:
+                fw_sign.sign(key, src, out)
+            except SystemExit as e:
+                raise pcbench.Bench("signing %s: %s" % (name, e))
+            return out
+
         variants = {"A": (None, None), "B": (VER_B, None), "B2": (VER_B2, None), "BETA": (VER_BETA, None),
                     "W": (VER_W, "espnetlink-fw_bench")}
         for name, (ver, proj) in variants.items():
             data = a_data if name == "A" else fw_image.patch(a_data, version=ver, project=proj)
             if not fw_image.verify(data):
                 raise pcbench.Bench("patched image %s does not verify" % name)
+            i = fw_image.info(data)
             fn = "wican-fw_obd_pro_bench_%s.bin" % name
+            p = os.path.join(tmp, "plain_" + fn)
+            with open(p, "wb") as f:
+                f.write(data)
+            with open(signed(p, fn), "rb") as f:
+                data = f.read()
             p = os.path.join(tmp, fn)
             with open(p, "wb") as f:
                 f.write(data)
-            i = fw_image.info(data)
             images[name] = {"path": p, "file": fn, "size": len(data), "sha256": hashlib.sha256(data).hexdigest(),
                             "version": i["version"], "project": i["project_name"], "layout_md5": flashed_md5}
         run.check("f0_images_patched", images["B"]["version"] == VER_B and images["W"]["project"] == "espnetlink-fw_bench")
+        with open(images["A"]["path"], "rb") as f:
+            a_up = f.read()                  # A as the upload routes get it
+        if key:
+            run.check("f0_images_signed_with_the_bench_key",
+                      fw_sign.signed_by(a_up, marks) == marks[0] and a_up[:len(a_data)] == a_data, marks[0][:16])
+        # the unit on A (2026-12-08): the plain build knows the release key alone, so A goes on
+        # as the owner's own build would, without a signature and with developer mode on
+        if on_plain:
+            print("== f0 the unit runs the plain build: image A goes on (developer mode on)", flush=True)
+            pfile = os.path.join(tmp, "plain_build.bin")
+            with open(pfile, "wb") as f:
+                f.write(p_data)
+            with open(signed(pfile, "plain_build_signed.bin"), "rb") as f:
+                plain.update(data=p_data, signed=f.read())
+            if found["settings"].get("developer_mode") is not True:
+                dut.restart({"fw_update": {"developer_mode": True}})
+            taken(a_data, "image A, the build that trusts the bench key")
+            quiet, st0 = quiet_since(st0)
+            run.check("f0_the_unit_took_image_a", runs(a_data) and quiet and dut.get("/api/ota/status").get("signing") is True,
+                      "elf_sha %s, unexpected_resets %s" % (dut.get("/api/restart/history").get("elf_sha"),
+                                                            st0.get("unexpected_resets")))
+            # the legs' restarts are counted from here: on this image
+            dut.unexpected = st0.get("unexpected_resets")
+            dut.restarts = 0
+            dut.as_found()
         # the server
         pi_run("mkdir -p %s/wican_pro/firmware/notes" % PI_ROOT)
         tls_dir = a.tls_dir
-        if not a.plain:
-            rc, _ = pi_run("test -d %s" % a.tls_dir)
-            if rc != 0:
-                tls_dir = "/home/meatpi/wican-tls"
-                print("  (no %s on the Pi: using %s; its certificate must name %s)" % (a.tls_dir, tls_dir, a.pi_ip))
+        rc, _ = pi_run("test -d %s" % a.tls_dir)
+        if rc != 0:
+            tls_dir = "/home/meatpi/wican-tls"
+            print("  (no %s on the Pi: using %s; its certificate must name %s)" % (a.tls_dir, tls_dir, a.pi_ip))
         scp(os.path.join(HERE, "..", "actors", "fw_server.py"), "/tmp/fw_server.py")
         for name in images:
             scp(images[name]["path"], "%s/%s" % (PI_ROOT, images[name]["file"]))
         pi_run("sudo -n systemctl stop fw_bench 2>/dev/null; sudo -n systemd-run --unit=fw_bench --collect -p User=meatpi "
-               "-p WorkingDirectory=/home/meatpi python3 -u /tmp/fw_server.py --root %s --port %d %s --redirect-images"
-               % (PI_ROOT, a.port, "--plain" if a.plain else "--tls-dir %s" % tls_dir))
+               "-p WorkingDirectory=/home/meatpi python3 -u /tmp/fw_server.py --root %s --port %d --tls-dir %s --redirect-images"
+               % (PI_ROOT, a.port, tls_dir))
         time.sleep(2)
         rc, out = pi_run("curl -sk -m 5 '%s://127.0.0.1:%d/__dump' | head -c 80" % (scheme, a.port))
         server_up = rc == 0 and "requests" in out
@@ -461,15 +601,25 @@ def main():
         if not server_up:
             raise pcbench.Bench("the release server did not come up on the Pi (journalctl -u fw_bench)")
         # the bench CA as a cert set, the settings, one restart
-        if not a.plain:
-            rc, ca = pi_run("cat /home/meatpi/wican-tls/ca.pem")
-            code, r = raw(base, "/api/certs/upload?set=fwbench&type=ca", "POST", ca.encode(), "application/x-pem-file", 30)
-            cert_uploaded = code == 200
-            run.check("f0_bench_ca_uploaded", cert_uploaded, "%s %s" % (code, r[:120]))
-        dut.restart({"fw_update": {"enabled": True, "channel": "alfa", "check_interval_h": 24,
-                                   "base_url": base_url, "cert_set": "" if a.plain else "fwbench"}})
+        rc, ca = pi_run("cat /home/meatpi/wican-tls/ca.pem")
+        code, r = raw(base, "/api/certs/upload?set=fwbench&type=ca", "POST", ca.encode(), "application/x-pem-file", 30)
+        cert_uploaded = code == 200
+        run.check("f0_bench_ca_uploaded", cert_uploaded, "%s %s" % (code, r[:120]))
+        staged = {"enabled": True, "channel": "alfa", "check_interval_h": 24,
+                  "base_url": base_url, "cert_set": "fwbench"}
+        # the legs run as a customer's unit does, developer mode off (2026-12-08): every
+        # file of the legs is signed, and a start with developer mode on rewrites the
+        # security log's file (12 KB, security_log/README.md "Flash writes at a start"),
+        # which f3's count of the first boot's writes would take for the update's
+        if "developer_mode" in found["settings"]:
+            staged["developer_mode"] = False
+        dut.restart({"fw_update": staged})
         st = fwu()
         run.check("f0_settings_applied", st.get("channel") == "alfa" and st.get("enabled") is True, json.dumps({k: st.get(k) for k in ("channel", "enabled")}))
+        if "developer_mode" in staged:
+            o = dut.get("/api/ota/status")
+            run.check("f0_developer_mode_off_for_the_legs", o.get("signing") is True and o.get("unsigned_ok") is False,
+                      json.dumps({k: o.get(k) for k in ("signing", "unsigned_ok")}))
         publish([release("A", a_info["version"], "stable")])
 
         # ---- f1: nothing newer, the ETag ------------------------------------------------------
@@ -556,12 +706,29 @@ def main():
                 run.check("f3_slot_valid_after_verify", (st or {}).get("rollback", {}).get("ota_state") == "valid" and not (st or {}).get("rollback", {}).get("pending_verify"), json.dumps((st or {}).get("rollback")))
             else:
                 run.metric("f3_settle_skipped", "no /ws/cli")
-            w = flash_writes()
+            fl = dut.get("/api/status").get("health", {}).get("flash") or {}
+            w = fl.get("writes")
             run.metric("f3_flash_writes_after_boot", w)
+            # the bytes and the erases beside the count (2026-12-08, a boot of 69
+            # writes): about 32 B a write with one erase is an NVS page turned over,
+            # hundreds of bytes a write is a file rewritten
+            run.metric("f3_flash_write_bytes_after_boot", fl.get("write_bytes"))
+            run.metric("f3_flash_erases_after_boot", "%s (%s B)" % (fl.get("erases"), fl.get("erase_bytes")))
             # the first boot of a new image writes: the job record outcome, the restart
             # history, config_backup refreshing a copy whose fw_version moved (11 measured
             # 2026-10-19); the bound catches the rewrote-everything class (37 files)
-            run.check("f3_flash_writes_bounded", w is not None and w <= 32, str(w))
+            # An NVS page that fills up on this very boot is reclaimed: its live entries
+            # are copied to a fresh page (32 B and a 4 B state word each, so two small
+            # writes an entry) and the old page is erased. 2026-12-08 12:48: 70 writes of
+            # 1,296 B with 2 erases, where the usual boot has 11 of 248 B with one: 59
+            # writes and 1,048 B more = 29 entries and one state word. That is not the
+            # update's doing, and the bytes tell it from a rewritten file (a whole page
+            # of 126 entries is under 5 KB; the security log's file alone is 12 KB).
+            wb, er = fl.get("write_bytes"), fl.get("erases")
+            reclaim = (w is not None and wb is not None and er is not None
+                       and 32 < w <= 300 and wb <= 6144 and er <= 2)
+            run.check("f3_flash_writes_bounded", w is not None and (w <= 32 or reclaim),
+                      "%s writes, %s B, %s erases%s" % (w, wb, er, " (small writes: an NVS page reclaimed)" if reclaim else ""))
             # the view is rebuilt by the first check after the restart (the device
             # schedules one 20 s after the network is up following an update; the bench
             # asks now instead of waiting)
@@ -603,7 +770,7 @@ def main():
                 wdata = f.read()
             code, txt = raw(base, "/api/ota/upload", "POST", wdata, "application/octet-stream", 300)
             run.check("f5_upload_refuses_foreign_image_400", code == 400 and "not a WiCAN PRO image" in txt, "%s %s" % (code, txt[:160]))
-            code, txt = raw(base, "/api/ota/upload?sha256=%s" % ("ab" * 32), "POST", a_data, "application/octet-stream", 300)
+            code, txt = raw(base, "/api/ota/upload?sha256=%s" % ("ab" * 32), "POST", a_up, "application/octet-stream", 300)
             run.check("f5_upload_with_wrong_sha256_400", code == 400 and "sha256 mismatch" in txt, "%s %s" % (code, txt[:160]))
             code, o = dut.api("/api/ota/status")
             run.check("f5_ota_idle_after", code == 200 and o.get("state") in ("idle", "failed"), json.dumps(o))
@@ -706,6 +873,7 @@ def main():
                 check()
                 before = info().get("fw_version")
                 b0 = dut.boot_count()
+                sl0 = seclog_next()
                 code, r = install({"target": "self"})
                 run.check("f10_install_b2_accepted", code == 202, "%s %s" % (code, str(r)[:120]))
                 job_id = (r or {}).get("job_id") if isinstance(r, dict) else None
@@ -744,6 +912,23 @@ def main():
                     run.check("f10_brake_streak_reset", brake.get("streak", 0) == 0, json.dumps(brake))
                 else:
                     run.metric("f10_note", "a rollback-enabled bootloader fell back after one crash")
+                # the security log (2026-12-04): the install and the way back, each once. The
+                # firmware reads the way back from the job record (two firmwares need not lay out
+                # the PSRAM alike, so the restart record may be gone), and only while the image
+                # that went back still sits in its slot: an old record is no news
+                told = seclog(sl0)
+                if told is not None:
+                    word = "after three crashes" if lr.get("by") == "app" else "by the bootloader"
+                    fw = [t for t in told if t[0].startswith("firmware_")]
+                    run.check("f10_security_log_has_the_install_and_the_way_back_once_each",
+                              fw == [("firmware_installed", "device", VER_B2), ("firmware_rollback", "device", word)],
+                              json.dumps(fw))
+                    time.sleep(1)
+                    dut.restart()
+                    time.sleep(3)
+                    again = [t for t in (seclog(sl0) or []) if t[0] == "firmware_rollback"]
+                    run.check("f10_security_log_does_not_say_it_again_at_the_next_start", len(again) == 1,
+                              json.dumps(again))
                 # the three crashes were asked for: a fresh baseline for the closing check
                 time.sleep(2)
                 st0 = dut.get("/api/status")
@@ -755,7 +940,7 @@ def main():
         if "f11" in legs:
             print("== f11 legacy push", flush=True)
             b0 = dut.boot_count()
-            body, ctype = multipart("ota_file", images["A"]["file"], a_data)
+            body, ctype = multipart("ota_file", images["A"]["file"], a_up)
             code, txt = raw(base, "/upload/ota.bin", "POST", body, ctype, 600)
             run.check("f11_legacy_push_200", code == 200 and '"ok":true' in txt.replace(" ", ""), "%s %s" % (code, txt[:160]))
             wait_boot(b0)
@@ -791,14 +976,96 @@ def main():
             run.check("f12_ota_status_idle_after_abort", idle, json.dumps(o))
             server_ctl(delay_ms=0)
 
+        # ---- f13: https only (2026-12-04) -----------------------------------------------------------
+        if "f13" in legs:
+            print("== f13 https only", flush=True)
+            # (a) an https list that names an http image: that release is dropped by the parser
+            http_rel = release("B2", VER_B2)
+            http_rel["image"]["url"] = "http://%s:%d/dl/%s" % (a.pi_ip, a.port + 1, images["B2"]["file"])
+            publish([http_rel, release("A", a_info["version"], "stable")])
+            st = check()
+            self = st["targets"]["self"]
+            run.check("f13_a_release_with_an_http_image_is_not_offered",
+                      (st.get("last_check") or {}).get("ok") is True and self.get("available") is False
+                      and (self.get("latest") or {}).get("version") != VER_B2,
+                      json.dumps({"last_check": st.get("last_check"), "available": self.get("available"),
+                                  "reason": self.get("reason"), "latest": (self.get("latest") or {}).get("version")}))
+            code, r = install({"target": "self", "version": VER_B2})
+            run.check("f13_and_cannot_be_installed_by_name", code == 404 and isinstance(r, dict) and r.get("code") == "unknown_version",
+                      "%s %s" % (code, str(r)[:120]))
+            # (b) a plain http release list address. A plain server of its own serves the very
+            # list there, so "nothing was asked" is something the server can say
+            plain_port = a.port + 1
+            plain_url = "http://%s:%d/" % (a.pi_ip, plain_port)
+            pi_run("sudo -n systemctl stop fw_bench_plain 2>/dev/null; sudo -n systemd-run --unit=fw_bench_plain --collect "
+                   "-p User=meatpi -p WorkingDirectory=/home/meatpi python3 -u /tmp/fw_server.py --root %s --port %d --plain"
+                   % (PI_ROOT, plain_port))
+            plain_up = True
+            time.sleep(2)
+            publish([release("B2", VER_B2), release("A", a_info["version"], "stable")])
+            rc, out = pi_run("curl -s -m 5 'http://127.0.0.1:%d/wican_pro/firmware/manifest.json' | head -c 400" % plain_port)
+            run.check("f13_the_plain_server_serves_the_list", rc == 0 and VER_B2 in out, out[:80])
+            pi_run("curl -s -m 5 -X POST 'http://127.0.0.1:%d/__reset'" % plain_port)
+            cur = dut.settings("fw_update")
+            dut.restart({"fw_update": {"base_url": plain_url}})
+            now = dut.settings("fw_update")
+            run.check("f13_a_plain_http_address_is_kept_as_typed",
+                      now.get("base_url") == plain_url and now.get("channel") == cur.get("channel")
+                      and now.get("cert_set") == cur.get("cert_set"), json.dumps(now)[:240])
+            st = fwu()
+            self = st["targets"]["self"]
+            run.check("f13_the_status_names_it", self.get("reason") == "not_https" and self.get("available") is False,
+                      json.dumps({k: self.get(k) for k in ("available", "reason")}))
+            st = check()
+            lc = st.get("last_check") or {}
+            run.check("f13_a_check_asks_nothing_and_says_why", lc.get("ok") is False and lc.get("error") == "not_https", json.dumps(lc))
+            code, r = install({"target": "self"})
+            run.check("f13_an_install_is_refused_409_not_https", code == 409 and isinstance(r, dict) and r.get("code") == "not_https",
+                      "%s %s" % (code, str(r)[:120]))
+            rc, out = pi_run("curl -s -m 5 'http://127.0.0.1:%d/__dump'" % plain_port)
+            try:
+                # the server's log holds the bench's own control calls too
+                # (/__reset writes its line after it emptied the log)
+                asked = [q for q in json.loads(out).get("requests", [])
+                         if not str(q.get("path", "")).startswith("/__")]
+            except ValueError:
+                asked = None
+            run.check("f13_the_plain_server_saw_no_request", asked == [], str(asked)[:200])
+            # back on the bench's https address: the list is read again
+            dut.restart({"fw_update": {"base_url": base_url}})
+            st = check()
+            self = st["targets"]["self"]
+            run.check("f13_back_on_https_the_list_is_read", (st.get("last_check") or {}).get("ok") is True
+                      and self.get("available") is True and (self.get("target") or {}).get("version") == VER_B2,
+                      json.dumps({"last_check": st.get("last_check"), "available": self.get("available"),
+                                  "target": (self.get("target") or {}).get("version")}))
+            pi_run("sudo -n systemctl stop fw_bench_plain 2>/dev/null; true")
+            plain_up = False
+
         # ---- close ----------------------------------------------------------------------------------
         print("== close", flush=True)
+        if plain:
+            # the legs' restarts, read before the unit changes its build again
+            dut.reset_check(run, st0)
+            before = dut.get("/api/status")
+            plain_back()
         if found.get("settings"):
             dut.restart({"fw_update": {k: found["settings"][k] for k in SETTINGS_KEYS if k in found["settings"]}})
         if cert_uploaded:
             dut.api("/api/certs?set=fwbench", "DELETE")
         restored = True
-        dut.reset_check(run, st0)
+        if plain:
+            quiet, _ = quiet_since(before)
+            now = dut.settings("fw_update")
+            o = dut.get("/api/ota/status")
+            run.check("close_the_plain_build_is_back_developer_mode_as_found",
+                      runs(plain["data"]) and quiet and o.get("signing") is True
+                      and now.get("developer_mode") == found["settings"].get("developer_mode")
+                      and o.get("unsigned_ok") is (found["settings"].get("developer_mode") is True),
+                      "elf_sha %s, developer_mode %s, unsigned_ok %s" % (dut.get("/api/restart/history").get("elf_sha"),
+                                                                        now.get("developer_mode"), o.get("unsigned_ok")))
+        else:
+            dut.reset_check(run, st0)
         dut.passing_checks(run)
         run.check("close_no_latched_faults", dut.get("/api/status").get("health", {}).get("faults", 0) == 0)
         exit_code = run.verdict("legs: " + " ".join(legs) if only else "")
@@ -811,6 +1078,7 @@ def main():
         if not restored and found.get("settings"):
             try:
                 print("== restoring the fw_update settings after the abort", flush=True)
+                plain_back()
                 dut.restart({"fw_update": {k: found["settings"][k] for k in SETTINGS_KEYS if k in found["settings"]}})
                 if cert_uploaded:
                     dut.api("/api/certs?set=fwbench", "DELETE")
@@ -819,6 +1087,8 @@ def main():
         try:
             if server_up:
                 pi_run("sudo -n systemctl stop fw_bench 2>/dev/null; true")
+            if plain_up:
+                pi_run("sudo -n systemctl stop fw_bench_plain 2>/dev/null; true")
             pi.close()
         except Exception:
             pass

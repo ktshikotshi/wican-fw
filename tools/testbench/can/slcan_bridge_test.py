@@ -18,15 +18,25 @@ Legs (each check prints PASS/FAIL/SKIP; the verdict is the last line):
      names both; python-can through --slcan receives exactly N frames in
      order while a /ws/can client beside it receives the same N; python-can
      TX and a WS TX land on PCAN; both bridges pumped the same chunk count;
-     0 drops at the server, the bridges and the controller.
+     0 drops at the server, the bridges and the controller. Then the burst
+     (2026-11-18): 400 and 2000 slcan lines written in one go reach the bus
+     once each, in order, nothing refused or dropped on the way.
   L  Linux on the Pi (--pi; SKIP with the reason when python-can or sudo is
      missing there): python-can straight at the DUT, and the manual's
      socat + slcand + SocketCAN route (candump, cansend).
+  S  a client that stalls (2026-11-17, a field report: port 3333 closed on
+     a phone about once a minute and held on a laptop). 1,100 frames/s on
+     the bus; slcan_stall_client.py on the Pi holds its ACKs back (tc
+     netem) or drops them (nft). ACKs late by 300 and 600 ms: no close, no
+     frame lost. Late by 2.5 s: the client stays, the loss is counted
+     (tx_drops) and said in the log. A client that keeps up beside one that
+     is behind loses nothing. A client that takes nothing for 10 s is
+     closed, the next one receives. SKIP without sudo, tc and nft there.
   R  settings back as found (one restart), planned restarts only, E lines
      and unexpected resets unchanged.
 
   python slcan_bridge_test.py --dut localhost:18081 --slcan localhost:18333
-         --dut-ip 10.42.1.194 --pi rpi001 [--pcan PCAN_USBBUS2] [--n 200]
+         --dut-ip 10.42.1.194 --pi rpi001 [--pcan PCAN_USBBUS1] [--n 200]
          [--skip-pi]
 test.ps1 slcan holds the tunnel (port 80 and 3333 of the DUT) and the
 console. Needs python-can on the PC (the IDF venv) and, for leg L, on the
@@ -46,6 +56,7 @@ import urllib.request
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib"))
 from wsmin import WS  # noqa: E402
+from slcan_filter_legs import legs_filter  # noqa: E402
 
 GEN_ID = 0x123
 HELLO = b"C\rS6\r\rO\r"  # python-can 4.6 on open: close, S6, an empty line, O
@@ -299,7 +310,7 @@ for i in $(seq 1 20); do [ -e /dev/netcan0 ] && break; sleep 0.25; done
 sudo -n slcand -o -c -s6 /dev/netcan0 can0 || { echo "RESULT fail slcand"; exit 0; }
 sleep 0.5
 sudo -n ip link set can0 up || { echo "RESULT fail link"; exit 0; }
-( timeout $SECS candump -n $N can0 > $OUT 2>&1; echo CANDUMP_DONE >> $OUT ) &
+( timeout $SECS candump -n $N can0,123:7FF > $OUT 2>&1; echo CANDUMP_DONE >> $OUT ) &
 sleep 0.4; echo READY
 while ! grep -q CANDUMP_DONE $OUT; do sleep 0.2; done
 cansend can0 325#2525
@@ -371,6 +382,354 @@ def pi_leg(pi, script_text, interp, args, pcan, n, fps, timeout_s=40):
     return result, lines[-6:]
 
 
+# ---- leg B, the burst: a client writes faster than the bus takes --------------------
+
+BURST_ID = 0x326
+FLASH_PROBE = "/data/slcan_flash_probe.bin"     # B15 writes it and takes it away again
+
+
+def burst_leg(dut, pcan, sl_host, sl_port, n):
+    """n slcan lines (BURST_ID, a 32-bit counter) written to the server in one
+    go: (the counters PCAN saw in order, the unit's counters that moved)"""
+    def counters():
+        bl = dut.get("/api/bridges") or {}
+        br = next((b for b in bl.get("bridges", []) if b["name"] == "br_slcan"), {}).get("stats", {})
+        sk = dut.get("/api/sockets") or {}
+        sv = next((x for x in sk.get("servers", []) if x["name"] == "slcan0"), {}).get("stats", {})
+        can = dut.get("/api/can") or {}
+        return {"send_errors": br.get("send_errors", 0), "codec_errors": br.get("codec_errors", 0),
+                "rx_drops": sv.get("rx_drops", 0), "tx": can.get("tx", 0), "tx_refused": can.get("tx_refused", 0),
+                "tx_lost": can.get("tx_lost", 0)}
+
+    c0 = counters()
+    s = socket.create_connection((sl_host, sl_port), timeout=5)
+    s.sendall(HELLO)
+    time.sleep(0.5)
+    pcan.clear_seen()
+    s.settimeout(30)
+    s.sendall(b"".join(b"t%03X8%08XAA550000\r" % (BURST_ID, i) for i in range(n)))
+    last = -1
+    quiet_since = time.time()
+    end = time.time() + 30
+    while time.time() < end:
+        with pcan._lock:
+            have = len(pcan.seen.get(BURST_ID, []))
+        if have != last:
+            last = have
+            quiet_since = time.time()
+        elif time.time() - quiet_since > 1.5:
+            break
+        time.sleep(0.05)
+    s.close()
+    with pcan._lock:
+        got = [int(h[:8], 16) for h in pcan.seen.get(BURST_ID, [])]
+    c1 = counters()
+    return got, {k: c1[k] - c0[k] for k in c0}
+
+
+# ---- leg S: a client that stalls ---------------------------------------------------
+
+STALL_CLIENT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "slcan_stall_client.py")
+STALL_FPS = 1100.0
+WS_CLIENT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ws_stall_client.py")
+WS_WRITE_ID = 0x100        # what ws_stall_client.py writes in its `write` mode
+
+
+class Stream(threading.Thread):
+    """PCAN at a steady frame rate: GEN_ID, DLC 8, a 32-bit counter in bytes
+    0..3 (big endian), what slcan_stall_client.py counts"""
+
+    def __init__(self, pcan, fps):
+        super().__init__(daemon=True)
+        self.pcan = pcan
+        self.fps = fps
+        self.sent = 0
+        self._halt = threading.Event()
+        self.start()
+
+    def run(self):
+        period = 1.0 / self.fps
+        nxt = time.perf_counter()
+        while not self._halt.is_set():
+            m = self.pcan.can.Message(arbitration_id=GEN_ID, is_extended_id=False,
+                                      data=self.sent.to_bytes(4, "big") + b"\xAA\x55\x00\x00")
+            try:
+                self.pcan.bus.send(m, timeout=0.2)
+                self.sent += 1
+            except Exception:
+                pass
+            nxt += period
+            while time.perf_counter() < nxt:
+                time.sleep(0)
+
+    def close(self):
+        self._halt.set()
+        self.join(timeout=2)
+
+
+def duplex_leg(pcan, sl_host, sl_port, n, fps, during=None):
+    """n slcan lines (BURST_ID) written in one go WHILE the bus streams fps
+    frames a second (GEN_ID) to the same client: (the burst's counters PCAN
+    saw, the stream frames sent from the client's first one on, the ones of
+    them the client did not get). `during` runs beside the stream in place
+    of the burst when n is 0 (the flash writes of B15)."""
+    s = socket.create_connection((sl_host, sl_port), timeout=5)
+    s.sendall(HELLO)
+    got = set()
+    first = []
+    stop = threading.Event()
+    head = b"t%03X8" % GEN_ID
+
+    def reader():
+        buf = b""
+        s.settimeout(0.5)
+        while not stop.is_set():
+            try:
+                d = s.recv(65536)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if not d:
+                break
+            buf += d
+            parts = buf.split(b"\r")
+            buf = parts.pop()
+            for ln in parts:
+                if ln.startswith(head) and len(ln) >= 13:
+                    try:
+                        c = int(ln[5:13], 16)
+                    except ValueError:
+                        continue
+                    if not first:
+                        first.append(c)
+                    got.add(c)
+
+    th = threading.Thread(target=reader, daemon=True)
+    th.start()
+    time.sleep(0.5)
+    pcan.clear_seen()
+    stream = Stream(pcan, fps)
+    time.sleep(2.0)
+    t0 = time.time()
+    if during is not None:
+        side = threading.Thread(target=during, daemon=True)
+        side.start()
+        side.join(60)
+    if n:
+        s.sendall(b"".join(b"t%03X8%08XAA550000\r" % (BURST_ID, i) for i in range(n)))
+    last = -1
+    quiet_since = time.time()
+    while n and time.time() - t0 < 60:
+        with pcan._lock:
+            have = len(pcan.seen.get(BURST_ID, []))
+        if have != last:
+            last = have
+            quiet_since = time.time()
+        elif time.time() - quiet_since > 1.5:
+            break
+        time.sleep(0.05)
+    time.sleep(1.0)
+    stream.close()
+    sent = stream.sent
+    time.sleep(2.0)
+    stop.set()
+    th.join(timeout=3)
+    s.close()
+    with pcan._lock:
+        burst = [int(h[:8], 16) for h in pcan.seen.get(BURST_ID, [])]
+    start = first[0] if first else 0
+    return burst, sent - start, sorted(set(range(start, sent)) - got)
+
+
+class RawCounter(threading.Thread):
+    """a client on this PC that reads all the time and counts the stream"""
+
+    def __init__(self, host, port):
+        super().__init__(daemon=True)
+        self.s = socket.create_connection((host, port), timeout=5)
+        self.s.sendall(HELLO)
+        self.s.settimeout(0.5)
+        self.first = self.last = None
+        self.cnt = 0
+        self.closed = False
+        self._halt = threading.Event()
+        self.start()
+
+    def run(self):
+        buf = b""
+        while not self._halt.is_set():
+            try:
+                d = self.s.recv(65536)
+            except socket.timeout:
+                continue
+            except OSError:
+                self.closed = True
+                break
+            if not d:
+                self.closed = True
+                break
+            buf += d
+            parts = buf.split(b"\r")
+            buf = parts.pop()
+            for line in parts:
+                if len(line) == 21 and line.startswith(b"t1238"):
+                    c = int(line[5:13], 16)
+                    self.first = c if self.first is None else self.first
+                    self.last = c
+                    self.cnt += 1
+
+    def lost(self):
+        return (self.last - self.first + 1 - self.cnt) if self.cnt else 0
+
+    def close(self):
+        self._halt.set()
+        self.join(timeout=2)
+        self.s.close()
+
+
+def stall_ready(pi):
+    """sudo, tc and nft on the Pi, or the reason the leg cannot run"""
+    try:
+        r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", pi,
+                            "sudo -n true && sudo -n tc -V >/dev/null && sudo -n nft -v >/dev/null && echo STALL_OK"],
+                           capture_output=True, text=True, timeout=30)
+    except Exception as e:
+        return "ssh to the Pi failed: %s" % e
+    return "" if "STALL_OK" in r.stdout else "sudo, tc (netem) or nft missing on the Pi"
+
+
+def stall_run(pi, dut_ip, secs, gap_ms, every_s, mode, quiet_end_s=1.0):
+    """one run of the stall client on the Pi: (result dict or None, EVENT close lines)"""
+    cmd = "python3 /tmp/slcan_stall_client.py %s 3333 %g %d %g %s %g" % (
+        dut_ip, secs, gap_ms, every_s, mode, quiet_end_s)
+    p = subprocess.run(["ssh", "-o", "BatchMode=yes", pi, cmd],
+                       capture_output=True, text=True, timeout=secs + 90)
+    res = None
+    for line in p.stdout.splitlines():
+        if line.startswith("RESULT "):
+            res = json.loads(line[7:])
+    return res, [l for l in p.stdout.splitlines() if l.startswith("EVENT close")]
+
+
+def stall_clean(pi, dut_ip):
+    """no rule and no delay left on the Pi, whatever a run left behind"""
+    subprocess.run(["ssh", "-o", "BatchMode=yes", pi,
+                    "sudo -n nft delete table ip slcanrepro 2>/dev/null; "
+                    "sudo -n tc qdisc del dev $(ip -o route get %s | sed -n 's/.* dev \\([^ ]*\\).*/\\1/p') root 2>/dev/null; true" % dut_ip],
+                   capture_output=True, timeout=30)
+
+
+def legs_stall(a, dut, pcan, sl_host, sl_port):
+    """A client whose ACKs come late keeps its connection and its frames; the
+    loss of a stall longer than the backlog is counted; a client that is gone
+    is closed; a client that keeps up is not held back by one that does not."""
+    print("== S: a client that stalls (%d frames/s on the bus)" % STALL_FPS, flush=True)
+    if a.skip_pi:
+        skip("S the stall legs", "--skip-pi")
+        return
+    why = stall_ready(a.pi)
+    if why:
+        skip("S the stall legs", why)
+        return
+    subprocess.run(["scp", "-q", STALL_CLIENT, a.pi + ":/tmp/slcan_stall_client.py"], check=True, timeout=30)
+
+    def stats():
+        """the server's counters, with the controller's two loss counters beside them"""
+        sk = dut.get("/api/sockets") or {}
+        st = dict(next((s for s in sk.get("servers", []) if s["name"] == "slcan0"), {}).get("stats", {}))
+        can = dut.get("/api/can") or {}
+        st["bus_lost"] = can.get("dispatch_drops", 0) + can.get("rx_missed", 0)
+        return st
+
+    def ring(needle):
+        return dut.ring_count(needle)
+
+    stream = Stream(pcan, STALL_FPS)
+    try:
+        time.sleep(1.0)
+
+        # S1: the control, a client that reads all the time
+        s0 = stats()
+        res, _ = stall_run(a.pi, a.dut_ip, 10, 0, 3, "none")
+        s1 = stats()
+        check("S1 no stall: the client holds, every frame arrives",
+              bool(res) and res["closes"] == 0 and res["lost_inside"] == 0 and res["frames"] > 8 * STALL_FPS
+              and s1.get("tx_drops", 0) == s0.get("tx_drops", 0) and s1["bus_lost"] == s0["bus_lost"],
+              res and {"closes": res["closes"], "frames": res["frames"], "lost": res["lost_inside"],
+                       "bus_lost": s1["bus_lost"] - s0["bus_lost"]})
+
+        # S2, S3: the ACKs late by 300 ms and by 600 ms, every 3 s (6.0.0-beta.11
+        # closed the client at 166 ms)
+        for n, gap in (("S2", 300), ("S3", 600)):
+            s0 = stats()
+            res, _ = stall_run(a.pi, a.dut_ip, 20, gap, 3, "delay", 3)
+            s1 = stats()
+            check("%s ACKs late by %d ms: no close, no frame lost, nothing dropped" % (n, gap),
+                  bool(res) and res["gaps"] >= 4 and res["closes"] == 0 and res["lost_inside"] == 0
+                  and s1.get("tx_drops", 0) == s0.get("tx_drops", 0) and s1["bus_lost"] == s0["bus_lost"],
+                  res and {"gaps": res["gaps"], "closes": res["closes"], "frames": res["frames"],
+                           "lost": res["lost_inside"], "tx_drops": s1.get("tx_drops", 0) - s0.get("tx_drops", 0),
+                           "bus_lost": s1["bus_lost"] - s0["bus_lost"]})
+
+        # S4: a stall longer than the backlog holds: the client stays, the loss is
+        # counted. The backlog is 64 KB since 2026-11-18 and /api/sockets reports
+        # it (32 KB on a build before that, which reports nothing), so the
+        # stall is one and a half times what the buffer and lwIP's send buffer
+        # (20 KB) hold of this bus as slcan text (22 bytes a frame), and stays
+        # under the 10 s after which a silent client is closed.
+        buf = (dut.get("/api/sockets") or {}).get("client_buffer_bytes") or 32768
+        long_ms = min(8000, int(1500.0 * (buf + 20480) / (STALL_FPS * 22)))
+        every = long_ms // 1000 + 4
+        print("   the client buffer is %d bytes: the long stall is %d ms, one every %d s" % (buf, long_ms, every),
+              flush=True)
+        s0 = stats()
+        b0, c0 = ring("a client is behind"), ring("the client caught up")
+        res, _ = stall_run(a.pi, a.dut_ip, 3 * every + 8, long_ms, every, "delay", 8)
+        s1 = stats()
+        drops = s1.get("tx_drops", 0) - s0.get("tx_drops", 0)
+        check("S4 ACKs late by %.1f s: the client stays" % (long_ms / 1000.0),
+              bool(res) and res["gaps"] >= 2 and res["closes"] == 0, res and {"gaps": res["gaps"], "closes": res["closes"]})
+        check("S4 the frames it lost are counted (tx_drops) and said in the log, none lost before the server",
+              # a dropped chunk carries one to seven frames, and the unit's own traffic on
+              # the bus (AutoPID) is dropped with the generator's without being counted lost
+              bool(res) and res["lost_inside"] > 0 and drops > 0
+              and drops <= res["lost_inside"] * 1.1 + 50 and res["lost_inside"] <= drops * 7
+              and ring("a client is behind") > b0 and ring("the client caught up") > c0
+              and s1["bus_lost"] == s0["bus_lost"],
+              res and {"lost": res["lost_inside"], "tx_drops": drops, "bus_lost": s1["bus_lost"] - s0["bus_lost"]})
+
+        # S5: a client that keeps up beside one that is behind
+        s0 = stats()
+        good = RawCounter(sl_host, sl_port)
+        time.sleep(0.5)
+        s5_secs = 2 * every + 6
+        res, _ = stall_run(a.pi, a.dut_ip, s5_secs, long_ms, every, "delay", 6)
+        time.sleep(0.5)
+        good.close()
+        check("S5 a client that keeps up loses nothing beside one that is behind",
+              bool(res) and res["closes"] == 0 and not good.closed and good.cnt > (s5_secs - 4) * STALL_FPS
+              and good.lost() == 0,
+              {"keeps_up": {"frames": good.cnt, "lost": good.lost(), "closed": good.closed},
+               "behind": res and {"gaps": res["gaps"], "lost": res["lost_inside"]}})
+
+        # S6: a client that is gone (no ACK at all for 15 s) is closed after 10 s
+        g0 = ring("took no data for")
+        res, closes = stall_run(a.pi, a.dut_ip, 30, 15000, 5, "ack", 1)
+        st = stats()
+        check("S6 a client that takes nothing for 10 s is closed, with the reason in the log",
+              bool(res) and res["closes"] == 1 and ring("took no data for") == g0 + 1,
+              {"closes": res and res["closes"], "log": ring("took no data for") - g0, "events": closes[:2]})
+        res, _ = stall_run(a.pi, a.dut_ip, 6, 0, 3, "none")
+        check("S6 the next client receives again",
+              bool(res) and res["closes"] == 0 and res["frames"] > 4 * STALL_FPS and res["lost_inside"] == 0
+              and st.get("clients", 1) == 0,
+              res and {"frames": res["frames"], "lost": res["lost_inside"], "clients_before": st.get("clients")})
+    finally:
+        stream.close()
+        stall_clean(a.pi, a.dut_ip)
+
+
 # ---- the legs ------------------------------------------------------------------------
 
 def bridges_on(bridges, jack):
@@ -384,7 +743,7 @@ def main():
     ap.add_argument("--dut-ip", default="10.42.1.194", help="the DUT's address as the Pi sees it (leg L)")
     ap.add_argument("--pi", default="rpi001")
     ap.add_argument("--skip-pi", action="store_true")
-    ap.add_argument("--pcan", default="PCAN_USBBUS2")
+    ap.add_argument("--pcan", default=os.environ.get("WICAN_PCAN_DUT", "PCAN_USBBUS1"))
     ap.add_argument("--n", type=int, default=200)
     ap.add_argument("--fps", type=float, default=100.0)
     a = ap.parse_args()
@@ -396,6 +755,10 @@ def main():
     planned = 0
 
     # ---- preflight --------------------------------------------------------------
+    # asked again for up to 40 s: a request through the tunnel to a unit that
+    # is just coming up fails at once (2026-11-18: a stage started 18 s after a
+    # restart of the unit ended with "no DUT" 7 s in; canmax had the same)
+    dut.wait_up(40)
     st = dut.get("/api/status")
     if not st:
         print("SLCAN BRIDGE FAIL: no DUT at", a.dut)
@@ -404,7 +767,7 @@ def main():
     unexp0 = st.get("unexpected_resets")
     err0 = (st.get("health") or {}).get("log_errors")
     print("dut: %s boot_count=%s unexpected=%s log_errors=%s" % (st.get("version"), boot0, unexp0, err0), flush=True)
-    found = {c: dut.settings(c) for c in ("socket_manager", "bridge_manager", "can_manager")}
+    found = {c: dut.settings(c) for c in ("socket_manager", "bridge_manager", "can_manager", "websocket_manager")}
     print("as found: servers=%s bridges=%s can=%s" % (
         [(s["name"], s["enabled"]) for s in found["socket_manager"]["servers"]],
         [(b["name"], b["a"], b["b"], b.get("enabled")) for b in found["bridge_manager"]["bridges"]],
@@ -415,10 +778,11 @@ def main():
         print("SLCAN BRIDGE FAIL: PCAN %s not usable: %s" % (a.pcan, e))
         sys.exit(1)
 
-    def submit(sock=None, br=None, can=None, why=""):
+    def submit(sock=None, br=None, can=None, ws=None, why=""):
         nonlocal planned
         changed = False
-        for comp, obj in (("socket_manager", sock), ("bridge_manager", br), ("can_manager", can)):
+        for comp, obj in (("socket_manager", sock), ("bridge_manager", br), ("can_manager", can),
+                          ("websocket_manager", ws)):
             if obj is None:
                 continue
             r = dut.api("/api/settings/" + comp, "PUT", obj)
@@ -446,6 +810,7 @@ def main():
     srv["enabled"] = True
     srv["proto"] = "tcp"
     srv["port"] = 3333
+    srv["allow_lan"] = True     # the bench's client is on the unit's home network (allow_lan, 2026-12-04)
     for b in bridges_on(br["bridges"], "slcan0"):
         b["enabled"] = False
     can["enabled"] = True
@@ -491,8 +856,9 @@ def main():
 
     # ---- leg R: restore -----------------------------------------------------------------
     print("== R: restore", flush=True)
-    submit(found["socket_manager"], found["bridge_manager"], found["can_manager"], why="the settings as found")
-    back = {c: dut.settings(c) for c in ("socket_manager", "bridge_manager", "can_manager")}
+    submit(found["socket_manager"], found["bridge_manager"], found["can_manager"], found["websocket_manager"],
+           why="the settings as found")
+    back = {c: dut.settings(c) for c in found}
     check("R1 settings back as found", back == found,
           {c: "same" if back[c] == found[c] else "DIFFERS" for c in found})
     st = dut.get("/api/status") or {}
@@ -519,9 +885,23 @@ def legs_bridged(a, dut, pcan, found, br, submit, sl_host, sl_port, ws_host, ws_
     br2["bridges"] = [b for b in br2["bridges"] if b["name"] not in ("br_slcan", "br_can")]
     br2["bridges"].append({"name": "br_can", "a": "can", "b": "ws_can", "translator": "slcan", "enabled": True})
     br2["bridges"].append({"name": "br_slcan", "a": "can", "b": "slcan0", "translator": "slcan", "enabled": True})
-    if len(br2["bridges"]) > 6:
-        raise RuntimeError("no free bridge slot for the rows (%d configured)" % len(br2["bridges"]))
-    submit(br=br2, why="the connection rows")
+    # six rows at most: a unit that carries five of its own (the canonical
+    # bench set since 2026-11) lends one for the run, leg R gives it back
+    while len(br2["bridges"]) > 6:
+        spare = next((b for b in reversed(br2["bridges"])
+                      if b["name"] not in ("br_slcan", "br_can")
+                      and not {"can", "slcan0", "ws_can"} & {b.get("a"), b.get("b")}), None)
+        if spare is None:
+            raise RuntimeError("no free bridge slot for the rows (%d configured)" % len(br2["bridges"]))
+        print("no free connection row: %s (%s, %s) is left out for the run" % (spare["name"], spare["a"], spare["b"]),
+              flush=True)
+        br2["bridges"].remove(spare)
+    # the monitor's channel is off on a unit with the canonical bench settings
+    ws2 = json.loads(json.dumps(found["websocket_manager"]))
+    for ch in ws2.get("channels", []):
+        if ch.get("name") == "ws_can":
+            ch["enabled"] = True
+    submit(br=br2, ws=ws2, why="the connection rows")
 
     bl = dut.get("/api/bridges") or {}
     up = {b["name"]: b.get("up") for b in bl.get("bridges", [])}
@@ -532,6 +912,13 @@ def legs_bridged(a, dut, pcan, found, br, submit, sl_host, sl_port, ws_host, ws_
     wrow = next((c for c in wsl.get("channels", []) if c["name"] == "ws_can"), {})
     check("B2 /api/sockets and /api/ws name the bridges", row.get("bridge") == "br_slcan" and wrow.get("bridge") == "br_can",
           {"slcan0": row.get("bridge"), "ws_can": wrow.get("bridge")})
+
+    # WICAN_SLCAN_LEGS=filter: the two filter legs alone (the trap and the
+    # restore still run), for work on them; the stage's verdict needs them all
+    if os.environ.get("WICAN_SLCAN_LEGS") == "filter":
+        print("WICAN_SLCAN_LEGS=filter: legs B3 to W are left out of this run", flush=True)
+        legs_filter(a, dut, pcan, submit, sl_host, sl_port, ws_host, ws_port, check, WsClient, Stream)
+        return
 
     stats0 = {s["name"]: s.get("stats", {}) for s in sk.get("servers", [])}
     can0 = dut.get("/api/can") or {}
@@ -571,6 +958,71 @@ def legs_bridged(a, dut, pcan, found, br, submit, sl_host, sl_port, ws_host, ws_
           {"server": st1, "dispatch_drops": can1.get("dispatch_drops"), "rx_missed": can1.get("rx_missed")})
     check("B10 the server's bytes_out moved", st1.get("bytes_out", 0) > stats0.get("slcan0", {}).get("bytes_out", 0), st1.get("bytes_out"))
 
+    # a client that writes a whole block at once (2026-11-18): until then the
+    # controller refused the frame behind the 16 it had in flight and of 400
+    # lines 161 to 209 reached the bus
+    for name, n in (("B11", 400), ("B12", 2000)):
+        got, moved = burst_leg(dut, pcan, sl_host, sl_port, n)
+        missing = sorted(set(range(n)) - set(got))
+        check("%s a burst of %d lines written in one go: every frame on the bus once, in order" % (name, n),
+              got == list(range(n)),
+              {"on_the_bus": len(got), "missing": len(missing), "first_missing": missing[0] if missing else None,
+               "duplicates": len(got) - len(set(got))})
+        check("%s nothing refused or dropped on the way" % name,
+              moved["send_errors"] == 0 and moved["codec_errors"] == 0 and moved["rx_drops"] == 0
+              and moved["tx_refused"] == 0 and moved["tx_lost"] == 0 and moved["tx"] >= n, moved)
+
+    # the same burst while the bus streams to the same client (2026-11-18): a
+    # first fix waited for the bus in the bridge's pump, the burst arrived and
+    # the client lost 162 of the stream's frames meanwhile (1015 at 2000 a
+    # second). The order is asserted too: until that day a frame of ours that
+    # lost arbitration was sent again BEHIND the frames handed over after it
+    # (42 of 2000 out of place at 1100 frames a second, 349 at 2000).
+    for name, fps in (("B13", STALL_FPS), ("B14", 2000.0)):
+        n = 2000
+        burst, sent, lost = duplex_leg(pcan, sl_host, sl_port, n, fps)
+        check("%s a burst of %d lines into a bus streaming %d frames a second: every frame on the bus once, in order" % (name, n, fps),
+              burst == list(range(n)),
+              {"on_the_bus": len(burst), "missing": len(set(range(n)) - set(burst)),
+               "duplicates": len(burst) - len(set(burst)),
+               "out_of_place": sum(1 for i, c in enumerate(burst) if c != i),
+               "arb_lost": (dut.get("/api/can") or {}).get("arb_lost")})
+        check("%s the client lost no frame of the stream meanwhile" % name,
+              sent > fps and not lost,
+              {"stream_frames": sent, "lost": len(lost), "first_lost_at": lost[0] if lost else None})
+
+    # the stream while the unit writes its flash (2026-11-18): an erase stops
+    # every task for about 23 ms, the frames of that time reach the jack at
+    # once, and its queue of 32 lost the client 384 frames at 2000 a second
+    # (886 at 3000) under three uploads; 256 places since
+    def flash_writes():
+        for _ in range(3):
+            try:
+                req = urllib.request.Request(dut.base + "/api/fs/upload?path=" + FLASH_PROBE,
+                                             data=os.urandom(32768), method="POST",
+                                             headers={"Content-Type": "application/octet-stream"})
+                urllib.request.urlopen(req, timeout=30).read()
+            except Exception as e:
+                print("   upload failed: %s" % e, flush=True)
+            time.sleep(1.0)
+
+    def flash_erases():
+        return ((((dut.get("/api/status") or {}).get("health") or {}).get("flash") or {}).get("erases") or 0)
+
+    e0, c0 = flash_erases(), dut.get("/api/can") or {}
+    burst, sent, lost = duplex_leg(pcan, sl_host, sl_port, 0, 2000.0, during=flash_writes)
+    e1, c1 = flash_erases(), dut.get("/api/can") or {}
+    try:
+        dut.api("/api/fs/file?path=" + FLASH_PROBE, "DELETE")
+    except Exception:
+        pass
+    check("B15 a bus streaming 2000 frames a second while the unit writes its flash (3 files of 32 KB): no frame lost",
+          e1 > e0 and sent > 2000 and not lost
+          and c1.get("dispatch_drops") == c0.get("dispatch_drops") and c1.get("rx_missed") == c0.get("rx_missed"),
+          {"erases": e1 - e0, "stream_frames": sent, "lost": len(lost),
+           "dispatch_drops": (c0.get("dispatch_drops"), c1.get("dispatch_drops")),
+           "rx_missed": (c0.get("rx_missed"), c1.get("rx_missed"))})
+
     # ---- leg L: Linux on the Pi -------------------------------------------------------
     print("== L: the Linux clients on %s" % a.pi, flush=True)
     if a.skip_pi:
@@ -596,6 +1048,156 @@ def legs_bridged(a, dut, pcan, found, br, submit, sl_host, sl_port, ws_host, ws_
                 ok = res is not None and len(res) == 3 and res[1] == str(n2)
                 check("L3 socat + slcand + candump on the Pi: N=%d frames" % n2, ok, res or tail)
                 check("L4 cansend from can0 reached the bus (0x325)", pcan.saw(0x325, "2525"), dict(pcan.seen))
+
+    legs_stall(a, dut, pcan, sl_host, sl_port)
+    legs_ws_stall(a, dut, pcan)
+    # legs M and F (2026-11-30): a client's own acceptance filter, and a list
+    # of CAN IDs on the connection row (slcan_filter_legs.py)
+    legs_filter(a, dut, pcan, submit, sl_host, sl_port, ws_host, ws_port, check, WsClient, Stream)
+
+
+# ---- leg W: a WebSocket client that stalls ---------------------------------------------
+
+def ws_run(pi, dut_ip, secs, mode, arg=None):
+    """one run of ws_stall_client.py on the Pi against /ws/can: its RESULT, or None"""
+    cmd = "python3 /tmp/ws_stall_client.py %s /ws/can %g %s%s" % (
+        dut_ip, secs, mode, "" if arg is None else " %g" % arg)
+    p = subprocess.run(["ssh", "-o", "BatchMode=yes", pi, cmd],
+                       capture_output=True, text=True, timeout=secs + 60)
+    for line in p.stdout.splitlines():
+        if line.startswith("RESULT "):
+            return json.loads(line[7:])
+    print("   ws client (%s) gave no result: %s" % (mode, (p.stdout + p.stderr).strip()[-200:]), flush=True)
+    return None
+
+
+def ws_pair(pi, dut_ip, first, second, lead_s=2.0):
+    """`first` (a reader) and, lead_s later, `second` beside it on the same
+    channel: their two results. Each is (secs, mode[, arg])."""
+    out = [None, None]
+
+    def run(i, args):
+        out[i] = ws_run(pi, dut_ip, *args)
+
+    t1 = threading.Thread(target=run, args=(0, first), daemon=True)
+    t1.start()
+    time.sleep(lead_s)
+    t2 = threading.Thread(target=run, args=(1, second), daemon=True)
+    t2.start()
+    t1.join(first[0] + 90)
+    t2.join(second[0] + 90)
+    return out[0], out[1]
+
+
+def legs_ws_stall(a, dut, pcan):
+    """A WebSocket client that takes nothing, or takes slowly, costs the other
+    clients of its channel nothing and does not hold the other direction; it
+    is closed after 10 s of taking nothing and its slot is free again."""
+    print("== W: a WebSocket client that stalls (%d frames/s on the bus)" % STALL_FPS, flush=True)
+    if a.skip_pi:
+        skip("W the WebSocket stall legs", "--skip-pi")
+        return
+    subprocess.run(["scp", "-q", WS_CLIENT, a.pi + ":/tmp/ws_stall_client.py"], check=True, timeout=30)
+
+    def stats():
+        ws = dut.get("/api/ws") or {}
+        st = dict(next((c for c in ws.get("channels", []) if c["name"] == "ws_can"), {}).get("stats", {}))
+        can = dut.get("/api/can") or {}
+        st["bus_lost"] = can.get("dispatch_drops", 0) + can.get("rx_missed", 0)
+        return st
+
+    def whole(res, secs):
+        return (bool(res) and res["closed"] == "no" and res["lost_inside"] == 0
+                and res["frames"] > (secs - 3) * STALL_FPS and res["max_gap_ms"] < 500)
+
+    def brief(res):
+        return res and {k: res[k] for k in ("frames", "lost_inside", "max_gap_ms", "closed") if k in res}
+
+    stream = Stream(pcan, STALL_FPS)
+    try:
+        time.sleep(1.0)
+
+        # W1: the control, one client that reads all the time
+        res = ws_run(a.pi, a.dut_ip, 8, "read")
+        check("W1 one WebSocket client: every frame, no gap", whole(res, 8), brief(res))
+
+        # W2: a second client that takes nothing at all. Before 2026-11-18 its
+        # first send that did not fit held the bridge for the server's send
+        # timeout (5 s), and every other client of the channel with it.
+        s0 = stats()
+        gone0 = dut.ring_count("took no data for")
+        res, bad = ws_pair(a.pi, a.dut_ip, (24, "read"), (20, "stall"))
+        s1 = stats()
+        check("W2 beside a client that takes nothing: the reader loses no frame and sees no gap",
+              whole(res, 24) and s1["bus_lost"] == s0["bus_lost"],
+              {"reader": brief(res), "bus_lost": s1["bus_lost"] - s0["bus_lost"]})
+        check("W2 what the silent client did not take is counted (tx_drops), and it is closed after 10 s with the reason in the log",
+              bool(bad) and bad["closed"] != "no" and s1.get("tx_drops", 0) > s0.get("tx_drops", 0)
+              and dut.ring_count("took no data for") == gone0 + 1,
+              {"silent": bad and bad["closed"], "tx_drops": s1.get("tx_drops", 0) - s0.get("tx_drops", 0),
+               "log": dut.ring_count("took no data for") - gone0})
+
+        # W3: a client that takes 2 KB a second (the bus makes 24): slow, not gone
+        res, slow = ws_pair(a.pi, a.dut_ip, (18, "read"), (14, "slow", 2000))
+        check("W3 beside a client that takes 2 KB a second: the reader loses no frame and sees no gap",
+              whole(res, 18), {"reader": brief(res), "slow": slow and {"took": slow.get("took"), "closed": slow["closed"]}})
+
+        # W4: the other direction while a client takes nothing: 50 lines a
+        # second written by the reader must all reach the bus
+        pcan.clear_seen()
+        s0 = stats()
+        res, _ = ws_pair(a.pi, a.dut_ip, (16, "write", 50), (12, "stall"))
+        time.sleep(1.0)
+        s1 = stats()
+        with pcan._lock:
+            got = [int(h[:8], 16) for h in pcan.seen.get(WS_WRITE_ID, [])]
+        check("W4 lines written to the bus while another client takes nothing: every one on the bus, in order",
+              bool(res) and res["written"] > 500 and got == list(range(res["written"]))
+              and s1.get("rx_drops", 0) == s0.get("rx_drops", 0),
+              {"written": res and res["written"], "on_the_bus": len(got),
+               "rx_drops": s1.get("rx_drops", 0) - s0.get("rx_drops", 0), "reader": brief(res)})
+
+        # W6: 6000 lines written over the WebSocket as fast as it takes them,
+        # a hundred a message (what a replay from a browser tool is). In
+        # messages of ten the unit kept up before the fix (4000 of 4000): the
+        # server's task was the brake, not the bus.
+        pcan.clear_seen()
+        s0 = stats()
+        res = ws_run(a.pi, a.dut_ip, 14, "burst", 6000)
+        time.sleep(1.0)
+        s1 = stats()
+        with pcan._lock:
+            got = [int(h[:8], 16) for h in pcan.seen.get(BURST_ID, [])]
+        check("W6 a burst of 6000 lines written over the WebSocket: every frame on the bus once, in order",
+              bool(res) and got == list(range(6000)) and s1.get("rx_drops", 0) == s0.get("rx_drops", 0),
+              {"on_the_bus": len(got), "in_order": got == sorted(got), "rx_drops": s1.get("rx_drops", 0) - s0.get("rx_drops", 0),
+               "burst_s": res and res.get("burst_s")})
+
+        # W7: a message above what the channel takes (4096 bytes) is answered
+        # with the close code for it (1009), not with a bare end of the connection
+        res = ws_run(a.pi, a.dut_ip, 6, "oversize", 5000)
+        check("W7 a message of 5000 bytes is refused with close code 1009",
+              bool(res) and res["closed"].startswith("close frame 1009"), res and res["closed"])
+
+        # W8: a client that only listens is not the connection the web server
+        # gives up when more arrive than it has places for (seven). It makes
+        # room by closing the one that was used longest ago, and it counts a
+        # use only when a connection SENDS: the reader's last one was its
+        # handshake, so every plain request after it made the reader the oldest
+        reader, crowd = ws_pair(a.pi, a.dut_ip, (14, "read"), (8, "crowd", 8), lead_s=3.0)
+        check("W8 a client that only listens stays when eight more connections arrive",
+              whole(reader, 14) and bool(crowd) and crowd.get("answered") == 8,
+              {"reader": brief(reader), "crowd": crowd})
+
+        # W5: afterwards the channel is as it was: no client left, a new one reads
+        time.sleep(11.0)        # the silent client of W4 is closed 10 s after its last byte
+        res = ws_run(a.pi, a.dut_ip, 6, "read")
+        time.sleep(1.0)
+        s2 = stats()
+        check("W5 the next client receives again and no slot is left taken",
+              whole(res, 6) and s2.get("clients", 1) == 0, {"reader": brief(res), "clients_after": s2.get("clients")})
+    finally:
+        stream.close()
 
 
 if __name__ == "__main__":

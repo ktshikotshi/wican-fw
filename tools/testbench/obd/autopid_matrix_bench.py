@@ -29,9 +29,9 @@ Legs:
   7  restore: config verbatim + settings as found (+ reboot), sim
      broadcast restored per --sim-restore
 
-  python autopid_matrix_bench.py [dut host[:port]] [--sim 192.168.8.1]
+  python autopid_matrix_bench.py [dut host[:port]] [--sim 10.8.8.1]
                                  [--sim-restore asis|on|off]
-                                 [--ack-pcan PCAN_USBBUS2]
+                                 [--ack-pcan PCAN_USBBUS1]
   --ack-pcan holds a PCAN channel open as a normal node during leg 5: it
   ACKs the simulator's broadcast, which then runs at its configured period
   (what a car's other ECUs do) instead of being retransmitted at line rate.
@@ -58,12 +58,13 @@ import urllib.error
 import urllib.request
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib"))
+import chip_free  # noqa: E402  (no app on the chip before a Test call)
 import sim_net  # noqa: E402  (the simulator's own link on any LAN)
 
 sim_net.install()
 
 DUT = "localhost:8081"
-SIM = "192.168.8.1"
+SIM = sim_net.sim_host()           # ECU sim v2 over its USB network link
 SIM_RESTORE = "asis"
 ACK_PCAN = None
 args = [a for a in sys.argv[1:]]
@@ -389,6 +390,7 @@ def main():
     check("leg0 device reachable", wait_device(60))
     _, info = api("/api/info")
     print("device:", info.get("device_id"), info.get("fw_version"))
+    chip_free.wait(DUT)  # no app on the chip (lib/chip_free.py: the test route answers 409 otherwise)
     code, r = api("/api/autopid/test", "POST", {"cmd": "0100"})
     raw0 = str(r.get("raw", "")) if isinstance(r, dict) else ""
     check("leg0 chip chain: 0100 answered by the simulator",
@@ -488,6 +490,7 @@ def main():
     got = wait_values(list(EXP_SPEC), 20)
     for n, v in EXP_SPEC.items():
         check(f"leg3 specific {n} == {v}", near(got.get(n), v), got.get(n))
+    chip_free.wait(DUT)  # no app on the chip (lib/chip_free.py: the test route answers 409 otherwise)
     code, r = api("/api/autopid/test", "POST",
                   {"cmd": "22F190", "init": "ATSH7E0", "rxheader": "7E8"})
     vin_lines = [l for l in str(r.get("raw", "")).split("\r") if l.strip()] if isinstance(r, dict) else []

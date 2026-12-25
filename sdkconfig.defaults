@@ -62,17 +62,49 @@ CONFIG_FREERTOS_HZ=1000
 CONFIG_FREERTOS_TIMER_TASK_STACK_DEPTH=3072
 CONFIG_FREERTOS_IN_IRAM=y
 CONFIG_LOG_COLORS=y
-CONFIG_LWIP_MAX_SOCKETS=18
+# 24 since 2026-12-05 (was 18): the HTTPS server's listener, its control
+# socket and its four sessions come on top of what every server had
+CONFIG_LWIP_MAX_SOCKETS=24
 CONFIG_LWIP_TCP_SND_BUF_DEFAULT=20480
 CONFIG_LWIP_TCP_WND_DEFAULT=20480
 CONFIG_LWIP_TCP_RECVMBOX_SIZE=64
 CONFIG_LWIP_PPP_SUPPORT=y
 CONFIG_LWIP_SNTP_MAX_SERVERS=2
 CONFIG_LWIP_HOOK_IP6_INPUT_NONE=y
-CONFIG_MBEDTLS_THREADING_C=n
+# The crypto library's locks (2026-12-05). Off since this file's first
+# version, when a TLS connection kept everything it used to itself. With
+# ESP-IDF 6 the library keeps ONE table of keys for every task (PSA) and
+# guards it with locks that exist only with this option: without it two TLS
+# handshakes in two tasks at the same moment (the HTTPS server's and an
+# outgoing one of MQTT, a Home Assistant push or the update check) write
+# that table unguarded. The IDF's own default is on.
+CONFIG_MBEDTLS_THREADING_C=y
+CONFIG_MBEDTLS_THREADING_PTHREAD=y
+# The unit makes its own certificate for HTTPS at its first start
+# (http_server_manager_cert.c)
+CONFIG_MBEDTLS_X509_CREATE_C=y
+CONFIG_MBEDTLS_X509_CRT_WRITE_C=y
+CONFIG_MBEDTLS_X509_CSR_WRITE_C=n
 CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
 CONFIG_MBEDTLS_SSL_PROTO_TLS1_3=y
+# A server chain that ends in a cross-signed copy of a root the bundle holds
+# (Cloudflare: WE1 under GTS Root R4 as signed by GlobalSign Root CA, which
+# left the bundle) is trusted at the root the bundle knows (2026-11-03,
+# the Home Assistant webhook behind a Cloudflare tunnel; about 700 B of heap
+# per TLS session)
+CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_CROSS_SIGNED_VERIFY=y
 CONFIG_MBEDTLS_ECP_FIXED_POINT_OPTIM=y
+# Outgoing TLS (the EU cybersecurity list's C6, 2026-12-08). A server
+# certificate's dates are checked against the clock; the rule for a unit
+# whose clock is not set is cert_manager's (cert_manager_verify.c). TLS 1.2
+# renegotiation is compiled out: no server this firmware talks to needs it,
+# TLS 1.3 has none, and esp-tls switches it ON for every client while the
+# library carries it. The RSA key exchange (TLS-RSA-WITH-*) is gone from
+# Mbed TLS 4 whatever this says (IDF 6.1 reads the option nowhere); the
+# line records the intent for a library that would bring it back.
+CONFIG_MBEDTLS_HAVE_TIME_DATE=y
+CONFIG_MBEDTLS_SSL_RENEGOTIATION=n
+CONFIG_MBEDTLS_KEY_EXCHANGE_RSA=n
 CONFIG_MBEDTLS_LARGE_KEY_SOFTWARE_MPI=n
 CONFIG_NVS_ALLOCATE_CACHE_IN_SPIRAM=y
 CONFIG_ESP_PROTOCOMM_SUPPORT_SECURITY_VERSION_0=y
@@ -109,10 +141,13 @@ CONFIG_MDNS_MEMORY_ALLOC_SPIRAM=y
 # below (ble_manager picks its GATT backend from this choice).
 CONFIG_BT_NIMBLE_ENABLED=y
 CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
-# CCCD store = notify chars (FFF1, CLI OUT, FFF3, FFF5, Service Changed)
-# x MAX_BONDS 3; the Kconfig default 8 lost subscriptions once the stream
-# channels (ble_http, ble_j2534) were appended (2026-09-21).
-CONFIG_BT_NIMBLE_MAX_CCCDS=16
+# CCCD store = notify chars (FFF1, CLI OUT, Service Changed, and one for
+# each place of ble_manager's channel registry: FFF3, FFF5, FFF9 and three
+# free ones) x MAX_BONDS 3; the Kconfig default 8 lost subscriptions once
+# the stream channels (ble_http, ble_j2534) were appended (2026-09-21), and
+# 16 would have with the sixth notify characteristic (imu_manager's live
+# data, 2026-12-16).
+CONFIG_BT_NIMBLE_MAX_CCCDS=27
 
 # sys_evt stack: the v6.0.2 default (2304) overflowed live in the WiFi HIL
 # app's got-IP handler path (2026-07-06), pin the classic 4608. Main's
@@ -219,3 +254,21 @@ CONFIG_SPI_FLASH_DANGEROUS_WRITE_ALLOWED=y
 # bootloader (esp_ota_get_bootloader_description, GET /api/fw_update).
 CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
 CONFIG_BOOTLOADER_PROJECT_VER=2
+
+# 2026-12-03: how deep a JSON text may nest before the parser refuses it. The
+# library's default is 1000, and the parser calls itself once per level: 64
+# bytes of stack per level, measured on the HTTP server's task (a 12 KB
+# stack). 24 levels cost 1.5 KB. The deepest document the firmware reads is a
+# backup that wraps a settings document, and a settings document may nest 12
+# levels (settings_manager, SM_JSON_MAX_DEPTH); the deepest real one has 4.
+# The stage `.\test.ps1 nesting` reads the limit back from the running unit.
+CONFIG_CJSON_NESTING_LIMIT=24
+
+# 2026-12-04: the stack hands over, with a UDP datagram, the interface it
+# arrived on (IP_PKTINFO). A UDP socket server that answers the unit's own
+# access point and USB link only (socket_manager's allow_lan off) needs it:
+# a datagram's sender address proves nothing, since a datagram needs no
+# answer. Without the option the component net_origin calls every datagram
+# "elsewhere" and such a server takes none. Cost: the address and the port a
+# datagram was sent to, kept with every datagram that waits in a socket.
+CONFIG_LWIP_NETBUF_RECVINFO=y

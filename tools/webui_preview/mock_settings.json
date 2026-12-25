@@ -13,6 +13,7 @@
    "pause_below_mv": 0,
    "pause_follow_sleep": true,
    "pause_mode": "requests_only",
+   "filters_via_can": false,
    "min_event_interval_ms": 1000,
    "cli": true,
    "dtc_enabled": false,
@@ -56,6 +57,11 @@
      "type": "string",
      "enum": [
       "0",
+      "1",
+      "2",
+      "3",
+      "4",
+      "5",
       "6",
       "7",
       "8",
@@ -79,6 +85,9 @@
       "all",
       "requests_only"
      ]
+    },
+    "filters_via_can": {
+     "type": "boolean"
     },
     "min_event_interval_ms": {
      "type": "integer",
@@ -239,6 +248,7 @@
    "passkey": 123456,
    "tx_power_dbm": 9,
    "pairing_at_boot": true,
+   "pairing_window_min": 5,
    "address": "public",
    "security_request": true,
    "bonding": true,
@@ -261,6 +271,19 @@
      "minimum": 0,
      "maximum": 999999
     },
+    "tx_power_dbm": {
+     "type": "integer",
+     "minimum": -12,
+     "maximum": 9
+    },
+    "pairing_at_boot": {
+     "type": "boolean"
+    },
+    "pairing_window_min": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 60
+    },
     "address": {
      "type": "string",
      "enum": [
@@ -269,14 +292,6 @@
      ]
     },
     "security_request": {
-     "type": "boolean"
-    },
-    "tx_power_dbm": {
-     "type": "integer",
-     "minimum": -12,
-     "maximum": 9
-    },
-    "pairing_at_boot": {
      "type": "boolean"
     },
     "bonding": {
@@ -361,6 +376,9 @@
        },
        "enabled": {
         "type": "boolean"
+       },
+       "can_ids": {
+        "type": "string"
        }
       },
       "required": [
@@ -374,7 +392,8 @@
       "a": "",
       "b": "",
       "translator": "raw",
-      "enabled": false
+      "enabled": false,
+      "can_ids": ""
      }
     }
    }
@@ -537,6 +556,18 @@
        },
        "full_first": {
         "type": "boolean"
+       },
+       "networks": {
+        "type": "string"
+       },
+       "only_car_online": {
+        "type": "boolean"
+       },
+       "only_on_change": {
+        "type": "boolean"
+       },
+       "keep_open": {
+        "type": "boolean"
        }
       },
       "required": [
@@ -558,7 +589,11 @@
       "cert_set": "",
       "car_model": "",
       "retain": true,
-      "full_first": true
+      "full_first": true,
+      "networks": "",
+      "only_car_online": false,
+      "only_on_change": false,
+      "keep_open": false
      }
     },
     "cli": {
@@ -828,13 +863,27 @@
    }
   }
  },
+ "first_setup": {
+  "values": {
+   "cli": true
+  },
+  "schema": {
+   "properties": {
+    "cli": {
+     "type": "boolean"
+    }
+   }
+  }
+ },
  "fw_update": {
   "values": {
    "enabled": true,
    "channel": "stable",
    "check_interval_h": 24,
+   "base_url": "https://raw.githubusercontent.com/meatpiHQ/meatpi-devices/main/",
    "cert_set": "",
-   "cli": true
+   "cli": true,
+   "developer_mode": false
   },
   "schema": {
    "properties": {
@@ -854,10 +903,16 @@
      "minimum": 1,
      "maximum": 168
     },
+    "base_url": {
+     "type": "string"
+    },
     "cert_set": {
      "type": "string"
     },
     "cli": {
+     "type": "boolean"
+    },
+    "developer_mode": {
      "type": "boolean"
     }
    }
@@ -873,6 +928,10 @@
    "gzip": false,
    "manual_override": false,
    "cert_set": "",
+   "networks": "",
+   "keep_open": true,
+   "rev": "",
+   "rev_sum": "",
    "cli": true
   },
   "schema": {
@@ -907,6 +966,18 @@
     "cert_set": {
      "type": "string"
     },
+    "networks": {
+     "type": "string"
+    },
+    "keep_open": {
+     "type": "boolean"
+    },
+    "rev": {
+     "type": "string"
+    },
+    "rev_sum": {
+     "type": "string"
+    },
     "cli": {
      "type": "boolean"
     }
@@ -916,15 +987,23 @@
  "http_server_manager": {
   "values": {
    "auth_enabled": false,
-   "auth_password": ""
+   "https": true,
+   "plain_http": "serve"
   },
   "schema": {
    "properties": {
     "auth_enabled": {
      "type": "boolean"
     },
-    "auth_password": {
-     "type": "string"
+    "https": {
+     "type": "boolean"
+    },
+    "plain_http": {
+     "type": "string",
+     "enum": [
+      "serve",
+      "redirect"
+     ]
     }
    }
   }
@@ -937,7 +1016,11 @@
    "smd_sensitivity": 0,
    "wom_threshold": 32,
    "stationary_s": 3,
-   "cli": true
+   "cli": true,
+   "live": false,
+   "live_rate": "50",
+   "gyro_range": "500",
+   "accel_range": "2"
   },
   "schema": {
    "properties": {
@@ -967,6 +1050,36 @@
     },
     "cli": {
      "type": "boolean"
+    },
+    "live": {
+     "type": "boolean"
+    },
+    "live_rate": {
+     "type": "string",
+     "enum": [
+      "25",
+      "50",
+      "100",
+      "200"
+     ]
+    },
+    "gyro_range": {
+     "type": "string",
+     "enum": [
+      "250",
+      "500",
+      "1000",
+      "2000"
+     ]
+    },
+    "accel_range": {
+     "type": "string",
+     "enum": [
+      "2",
+      "4",
+      "8",
+      "16"
+     ]
     }
    }
   }
@@ -1138,6 +1251,7 @@
   "values": {
    "tcp_enabled": false,
    "tcp_port": 5515,
+   "tcp_allow_lan": false,
    "udp_enabled": false,
    "udp_host": "",
    "udp_port": 5514,
@@ -1157,6 +1271,9 @@
      "type": "integer",
      "minimum": 1,
      "maximum": 65535
+    },
+    "tcp_allow_lan": {
+     "type": "boolean"
     },
     "udp_enabled": {
      "type": "boolean"
@@ -1382,7 +1499,7 @@
     "max_runtime_ms": {
      "type": "integer",
      "minimum": 100,
-     "maximum": 120000
+     "maximum": 3600000
     },
     "allow_reflash": {
      "type": "boolean"
@@ -1390,6 +1507,18 @@
     "exclusive": {
      "type": "boolean"
     },
+    "cli": {
+     "type": "boolean"
+    }
+   }
+  }
+ },
+ "security_log": {
+  "values": {
+   "cli": true
+  },
+  "schema": {
+   "properties": {
     "cli": {
      "type": "boolean"
     }
@@ -1405,6 +1534,10 @@
    "sleep_delay_min": 5,
    "periodic_wakeup": false,
    "wakeup_interval_min": 30,
+   "batt_alert": false,
+   "batt_alert_mv": 12100,
+   "wake_gap_min": 30,
+   "car_wake_mv": 12200,
    "cli": true
   },
   "schema": {
@@ -1439,6 +1572,24 @@
      "type": "integer",
      "minimum": 5,
      "maximum": 1440
+    },
+    "batt_alert": {
+     "type": "boolean"
+    },
+    "batt_alert_mv": {
+     "type": "integer",
+     "minimum": 12000,
+     "maximum": 13000
+    },
+    "wake_gap_min": {
+     "type": "integer",
+     "minimum": 5,
+     "maximum": 1440
+    },
+    "car_wake_mv": {
+     "type": "integer",
+     "minimum": 12000,
+     "maximum": 14000
     },
     "cli": {
      "type": "boolean"
@@ -1478,6 +1629,9 @@
        },
        "enabled": {
         "type": "boolean"
+       },
+       "allow_lan": {
+        "type": "boolean"
        }
       },
       "required": [
@@ -1491,7 +1645,8 @@
       "port": 3333,
       "max_clients": 2,
       "keepalive_s": 30,
-      "enabled": false
+      "enabled": false,
+      "allow_lan": false
      }
     }
    }
@@ -1544,7 +1699,8 @@
   "values": {
    "gps": true,
    "console": false,
-   "cli": true
+   "cli": true,
+   "gps_sources": "usb,link,car"
   },
   "schema": {
    "properties": {
@@ -1556,6 +1712,9 @@
     },
     "cli": {
      "type": "boolean"
+    },
+    "gps_sources": {
+     "type": "string"
     }
    }
   }
@@ -1761,6 +1920,7 @@
    "hostname": "",
    "sta_auto_reconnect": true,
    "sta_max_retry": -1,
+   "sta_search_interval_s": 30,
    "sta_ip_mode": "dhcp",
    "sta_static_ip": "",
    "sta_static_netmask": "255.255.255.0",
@@ -1856,6 +2016,11 @@
      "type": "integer",
      "minimum": -1,
      "maximum": 1000
+    },
+    "sta_search_interval_s": {
+     "type": "integer",
+     "minimum": 10,
+     "maximum": 3600
     },
     "sta_ip_mode": {
      "type": "string",

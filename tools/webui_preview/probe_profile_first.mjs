@@ -6,7 +6,9 @@
    own request and stored, and a car seen without its VIN can be folded into
    the entry it belongs to ("Same car as...").
 
-   Five page boots over the mock:
+   Six page boots over the mock (B2 since 2026-11-10: a profile that mixes
+   standard and manufacturer requests sends its first three MANUFACTURER
+   requests with the detection, and the step's words say what the job does):
      A  the step opens on section 1 with the two choices, detection the default,
         Detect waiting for the two ticks as before
      B  a profile chosen before the probe: the pill at the right edge of the
@@ -20,6 +22,9 @@
      D  the list: a car without a VIN shows "No VIN" and "Same car as...";
         folding it into the VIN car calls the merge route and drops the entry
      E  no JS errors on any of them
+     F  (2026-11-27) a detection WiCAN refuses to start says so, in the
+        refusal's own words and without the ignition advice; and while a
+        detection looks, the step names SAE J1850 and the K-line too
    usage: node probe_profile_first.mjs   (after make_preview.py; node >= 20) */
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -119,6 +124,35 @@ async function detect(p, name, wait = 4800) {
     check("B: Test profile is enabled", tb && !tb.disabled);
     check("B: no JS errors", p.errs.length === 0, p.errs.slice(0, 2));
   }
+  /* B2 (2026-11-10): which requests go with the detection. The job only uses
+     them after the standard requests stayed silent, so a profile's standard
+     rows are passed over for its first three manufacturer requests; a
+     profile of standard rows only (B above) sends those as before */
+  {
+    const par = (name) => [{ name, expression: "B4", unit: "", class: "none" }];
+    const mixed = { car_model: "Toyota: Sienna 2021-", init: "ATSP6;ATAT1;", pids: [
+      { pid: "015B1", pid_init: "", parameters: par("HYB_SOC") },
+      { pid: "01A61", pid_init: "", parameters: par("ODOMETER") },
+      { pid: "221F9A2", pid_init: "ATSH7D2;ATFCSH7D2;ATFCSD300000;ATFCSM1;", parameters: par("HV_SOC") },
+      { pid: "0105", pid_init: "", parameters: par("COOLANT") },
+      { pid: "22 1F 5B", pid_init: "", parameters: par("HV_TEMP") },
+      { pid: "2101", pid_init: "ATSH7E2;", parameters: par("HV_V") },
+      { pid: "2103", pid_init: "ATSH7E2;", parameters: par("HV_A") }] };
+    const p = await openVehicle({ __name: "B2", detect: "profileonly", profiles: [mixed] });
+    await chooseProfile(p, "B2");
+    check("B2: the note under Detect says what the job does: standard requests on each CAN protocol first, the profile's own requests for a car that answers none",
+      /WiCAN looks for the car with standard requests on each CAN protocol, then reads the VIN and the standard PIDs/.test(p.text()) &&
+      /confirmed by the profile's own first requests instead/.test(p.text()) && !/pins the protocol the profile expects/.test(p.text()),
+      (p.text().match(/About 10 to 20 s[^]{0,260}/) || [""])[0]);
+    check("B2: section 1 no longer says the detection uses the profile's protocol", /confirmed by the profile's own requests, and the car is stored under this name either way/.test(p.text()) && !/uses the profile's protocol and requests/.test(p.text()));
+    await detect(p, "B2");
+    const probe = p.M().scanProbe || {};
+    const want = [{ cmd: "221F9A2", init: "ATSH7D2;ATFCSH7D2;ATFCSD300000;ATFCSM1;" }, "221F5B", { cmd: "2101", init: "ATSH7E2;" }];
+    check("B2: the detect body carries the profile's first three MANUFACTURER requests with their inits, the standard rows passed over",
+      probe.profile === "Toyota: Sienna 2021-" && JSON.stringify(probe.list) === JSON.stringify(want), probe.list);
+    check("B2: the car is confirmed by the first of them", /New vehicle: Toyota Sienna 2021/.test(p.text()) && /221F9A2/.test(p.text()), (p.text().match(/New vehicle[^\n]{0,200}/) || [""])[0]);
+    check("B2: no JS errors", p.errs.length === 0, p.errs.slice(0, 2));
+  }
   /* C: a car that answers nothing standard */
   {
     const p = await openVehicle({ __name: "C1", detect: "profileonly" });
@@ -151,6 +185,27 @@ async function detect(p, name, wait = 4800) {
     check("D: the merge route was called with the VIN car as the target", merges.length === 1 && merges[0].from === "fp:0a70ff20" && merges[0].into === VIN, merges);
     check("D: the list is down to the VIN car, which carries the face", p.$$(".qs-net").length === 1 && /Bench car/.test(p.text()) && (p.M().vehicles.vehicles[0].faces || []).includes("0a70ff20"), p.M().vehicles.vehicles[0].faces);
     check("D: no JS errors", p.errs.length === 0, p.errs.slice(0, 2));
+  }
+  /* F (2026-11-27, GitHub issue #1022): a detection WiCAN refuses to start asked the car
+     nothing. Until then the banner read "The car did not answer" with the ignition and
+     the plug as the advice, whatever the refusal said */
+  {
+    const p = await openVehicle({ __name: "F1", detect: "refused" });
+    await detect(p, "F1", 900);
+    const t = p.text();
+    check("F1: a refused detection says WiCAN did not ask, with the refusal's own sentence", /WiCAN did not ask the car\. the vehicle bus runs at 250 kbit\/s and the protocol setting 6 transmits at 500: nothing is transmitted \(set the protocol to Automatic\)\. Nothing was sent to the vehicle\./.test(t),
+      (t.match(/WiCAN did not ask[^]{0,220}/) || [(t.match(/did not answer[^]{0,160}/) || [""])[0]])[0]);
+    check("F1: it does not blame the ignition or the plug, and does not say the car did not answer", !/The car did not answer/.test(t) && !/Usually the ignition is off/.test(t));
+    check("F1: Try again and section 1 are still there", !!p.btn(/Try again/) && /1\. Which car is this\?/.test(t));
+    check("F1: no JS errors", p.errs.length === 0, p.errs.slice(0, 2));
+  }
+  {
+    const p = await openVehicle({ __name: "F2" });
+    p.tick(p.$("#qs-plugged")); p.tick(p.$("#qs-ignition"));
+    p.btn(/Detect my vehicle/).click(); await sleep(500);
+    check("F2: while it looks, the step says the job goes on to SAE J1850 and the K-line behind the CAN protocols",
+      /Detecting the OBD protocol/.test(p.text()) && /Then on SAE J1850 and the K-line, for a car from before CAN/.test(p.text()), (p.text().match(/Detecting the OBD protocol[^]{0,260}/) || [""])[0]);
+    check("F2: no JS errors", p.errs.length === 0, p.errs.slice(0, 2));
   }
 
   console.log(fails ? `FAILED ${fails} of ${total}` : `ALL PASS (${total} checks)`);

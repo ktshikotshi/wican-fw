@@ -21,9 +21,11 @@ Steps (about 9 min): r0 preflight, r1 flash + boot, r2 boot health, r3 UI
 and API, r4 a settings round trip, r5 OBD (autopid values, ELM over
 ws_obd), r6 CAN frames flow, r7 MQTT, r8 the HA webhook sta_ip bench (the
 PSRAM-stack canary), r9 the updater's check, r10 an OTA upload of the same
-image, r11 the writers (backup copy, log ring, a script), r12 BLE, r13 the
-closing audit (stack watermarks, heap floors, resets, faults, E lines, the
-console, the supply current) and the restore.
+image, r11 the writers (backup copy, log ring, a script), r12 BLE, r12w the
+OBD chip's wake (issue 1023, the device killer: a real sleep and wake, and
+the bring-up behind it must not pulse the chip's reset inside the chip's own
+boot), r13 the closing audit (stack watermarks, heap floors, resets, faults,
+E lines, the console, the supply current, the chip's store) and the restore.
 
 Rig: the DUT on the bench AP reached through an ssh tunnel (--dut
 localhost:18081; test.ps1 opens it, --tunnel opens one here), the Pi
@@ -37,6 +39,14 @@ bus. The DUT holds the canonical bench settings (TESTING.md).
       [--console COMx] [--no-flash] [--tunnel] [--only r1,r5] [--cap-s 900]
       [--logdir DIR] [--record-dir test-reports/release]
 
+A release asks for an admin password (since 6.0.0-beta.19, `.\\build.ps1
+-Release`). The test sets the unit's first one after the flash, or finds the
+one an earlier run kept (test-reports/release/unit_admin_password.txt, never
+in the repository), and carries it in every request, also those of the
+scripts it starts (lib/bench_login.py). It cannot take the password away
+again, the firmware does not allow that: the benches go on after a plain
+build was flashed (testing/release.md).
+
 Verdict line: RELEASE TEST PASS / FAIL (PARTIAL with --only or --no-flash:
 the publisher refuses those records).
 """
@@ -46,6 +56,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import socket
 import subprocess
 import sys
@@ -58,9 +69,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.normpath(os.path.join(HERE, "..", "..", ".."))
 sys.path.insert(0, os.path.join(HERE, "..", "lib"))
 sys.path.insert(0, os.path.join(REPO, "tools"))
+import bench_login  # noqa: E402
 import bench_ports  # noqa: E402
+import bench_surface  # noqa: E402
 import fw_image  # noqa: E402
+import fw_sign  # noqa: E402
 import pcbench  # noqa: E402
+import release_sign  # noqa: E402
 
 PROJECT = "wican-fw_obd_pro"
 ELF_SHA_OFF = fw_image.DESC_OFF + 144          # the descriptor's elf_sha256
@@ -79,6 +94,7 @@ STEPS = [  # id, title, budget_s
     ("r10", "OTA upload of the same image", 150),
     ("r11", "the writers: backup copy, log ring, a script", 45),
     ("r12", "BLE", 30),
+    ("r12w", "the OBD chip's wake: no reset inside the chip's own boot", 150),
     ("r13", "closing audit and restore", 300),
 ]
 # PSRAM-stack tasks and the step that drives them (section 5 of the design)
@@ -93,10 +109,11 @@ MATRIX = {
     "rtc_sntp": "r2", "batt_sampler": "r2", "batt_events": "r2",
     "imu_events": "r2", "imu_detector": "r2", "sd_detect": "r2",
     "usb_presence": "r2", "usb_net_dev": "r2", "can_bridge": "r6",
+    "can_bridge_tx": "r6", "socket_pace": "r6", "ws_tx": "r5",
     "j2534_cdc": "reviewed", "config_mode": "reviewed",
     "data_dest": "r7", "vpn_state": "reviewed", "can_core_rx": "r6",
     "isotp": "reviewed", "j1939": "reviewed", "j2534": "reviewed",
-    "j2534_rx": "reviewed", "espnl_link": "reviewed",
+    "j2534_rx": "reviewed", "j2534_per": "reviewed", "espnl_link": "reviewed",
     "usb_acm_rx": "reviewed", "usb_acm_gps": "reviewed",
 }
 # "reviewed": no step drives the task on this rig (no dongle, no J2534 tester,
@@ -210,11 +227,15 @@ class ReleaseTest:
         self.console = None
         self.console_log = os.path.join(a.logdir, "console.log")
         self.console_stop = self.console_log + ".stop"
+        self.console_cmd = self.console_log + ".cmd"     # a line for the tail to type
         self.tunnel = None
         self.t_start = time.time()
         self.st0 = None
         self.image = None
         self.info = {}
+        self.key = ""               # the release key's digest (tools/release.json)
+        self.signed = False         # the image under test carries its signature
+        self.first_use = False      # it has the first-use rules
         self.device_id = ""
 
     # ---- the frame -------------------------------------------------------------------
@@ -254,11 +275,23 @@ class ReleaseTest:
         print("[%s] %s %s (%.1f s)%s" % (verdict, sid, title, secs, "  " + note if note else ""),
               flush=True)
 
+    def log_in(self):
+        """How the unit let us in: open, first, known or refused, and why."""
+        return bench_login.log_in(self.base, self.a.dut_ip, keep=bench_login.password_file(self.a.record_dir))
+
+    def on_the_pi(self, script, *args):
+        """The command line of a bench script on the Pi, with the unit's
+        password in its environment when it has one."""
+        pw = bench_login.password()
+        env = "%s=%s %s=%s " % (bench_login.ENV_PW, shlex.quote(pw), bench_login.ENV_HOSTS, self.a.dut_ip) if pw else ""
+        return "cd ~/wican && %spython3 -u %s %s" % (env, script, " ".join(args))
+
     def wait_up(self, deadline_s=150):
+        """Until the unit answers; 401 is an answer (it wants a password)."""
         t0 = time.time()
         while time.time() - t0 < deadline_s:
             code, _ = self.dut.api("/api/info", timeout=4)
-            if code == 200:
+            if code in (200, 401):
                 return time.time() - t0
             time.sleep(2)
         return None
@@ -294,7 +327,8 @@ class ReleaseTest:
         tail = os.path.join(HERE, "..", "lib", "console_tail.py")
         self.console = subprocess.Popen(
             [sys.executable, "-u", tail, port, self.console_log, "--secs",
-             str(self.a.cap_s + 300), "--stop-file", self.console_stop],
+             str(self.a.cap_s + 300), "--stop-file", self.console_stop,
+             "--cmd-file", self.console_cmd],
             stdout=open(self.console_log + ".keys", "w"), stderr=subprocess.STDOUT)
         time.sleep(1.5)
 
@@ -313,8 +347,29 @@ class ReleaseTest:
     def r0_preflight(self):
         a, run = self.a, self.run
         path = a.image or current_image()
+        # the release key (2026-12-08): a release is the SIGNED file that
+        # tools/release_sign.py makes beside the build's image. It is what is
+        # tested when it is there, with developer mode off; a build without
+        # one is tested with developer mode on and its record says so (the
+        # publisher looks for the signed file's record)
+        self.key = release_sign.pinned_digest()
+        if not a.image:
+            signed, state = release_sign.signed_copy(path, self.key)
+            if state == "signed":
+                path = signed
         self.image, self.info = image_facts(path)
         info = self.info
+        self.signed = fw_sign.signed_by(self.image, [self.key]) == self.key
+        run.metric("image_signed_with", self.key if self.signed else "nothing")
+        run.check("image_names_the_release_key", self.key.encode("ascii") in self.image.lower(), self.key)
+        if self.signed:
+            plain = path[:-len(".signed.bin")] + ".bin" if path.endswith(".signed.bin") else ""
+            run.check("signed_file_is_the_build_beside_it",
+                      os.path.isfile(plain) and self.image.startswith(open(plain, "rb").read()),
+                      plain or "the signed file is not named <image>.signed.bin")
+        else:
+            print("NOTE: no file signed with the release key (python tools\\release_sign.py makes it): "
+                  "this build is tested with developer mode on, and the record is not a release's")
         run.metric("image_path", info["path"])
         run.metric("image_sha256", info["sha256"])
         run.metric("image_version", info["version"])
@@ -326,8 +381,27 @@ class ReleaseTest:
         vtxt = open(os.path.join(REPO, "version.txt"), encoding="utf-8").read().strip()
         run.check("image_version_is_version_txt", info["version"] == vtxt,
                   "%s vs %s" % (info["version"], vtxt))
+        # a release image carries no MQTT bench surface (2026-12-03): the
+        # image itself is read, as tools/bench_surface.py does after a build
+        surface = {m: n for m, n in bench_surface.scan(self.image).items() if n}
+        run.check("image_has_no_mqtt_bench_surface", not surface,
+                  json.dumps(surface) if surface else "none of %s" % ", ".join(
+                      m.decode() for m in bench_surface.MARKERS))
+        # nor does it trust a bench PC's signing key (2026-12-04, signed
+        # firmware): such an image takes whatever that PC signs. Read from
+        # the image, as tools/fw_sign.py marker does after every build
+        bench_keys = sorted({m.group(1).decode().lower() for m in fw_sign.MARK.finditer(self.image)})
+        run.check("image_trusts_no_bench_signing_key", not bench_keys,
+                  ", ".join(bench_keys) if bench_keys else "no WICAN-BENCH-FW-KEY text in the image")
+        # the first-use rules (2026-12-18): what is signed as a release has them
+        self.first_use = release_sign.FIRST_USE_MARK in self.image
+        run.metric("image_first_use_rules", "on" if self.first_use else "off")
+        if self.signed:
+            run.check("image_has_the_first_use_rules", self.first_use, "built with .\\build.ps1 -Release")
         code, out = ssh(a.pi, "true", 20)
         run.check("pi_answers", code == 0, out.strip()[:120])
+        how, why = self.log_in()
+        run.check("bench_may_talk_to_the_dut", how != "refused", why or how)
         code, inf = self.dut.api("/api/info", timeout=6)
         run.check("dut_answers", code == 200 and isinstance(inf, dict),
                   "%s %s" % (code, (inf or {}).get("fw_build") if isinstance(inf, dict) else inf))
@@ -335,7 +409,7 @@ class ReleaseTest:
             self.device_id = inf.get("device_id", "")
         if not a.no_flash:
             run.check("console_port_known", bool(a.console), a.console or "none by role")
-        psu = os.path.join(HERE, "..", "lib", "owon_psu.py")
+        psu = os.path.join(HERE, "..", "lib", "bench_psu.py")
         code, out = sh([sys.executable, psu, "status"], 40)
         m = re.search(r"(\d+) mA", out)
         run.check("psu_answers", code == 0 and m is not None, out.strip()[-120:])
@@ -349,6 +423,7 @@ class ReleaseTest:
         self.found["autopid"] = self.dut.settings("autopid")
         self.found["ha_webhooks"] = self.dut.settings("ha_webhooks")
         self.found["script_engine"] = self.dut.settings("script_engine")
+        self.found["fw_update"] = self.dut.settings("fw_update")
         # the coverage matrix against the audit's task table
         code, out = sh([sys.executable, os.path.join(REPO, "tools", "stack_audit.py"),
                         "--tasks-json"], 120)
@@ -366,6 +441,15 @@ class ReleaseTest:
         run.metric("psram_tasks_unmapped", ",".join(unmapped) or "none")
         if unmapped:
             print("WARN: PSRAM-stack tasks with no release-test step: %s" % ", ".join(unmapped))
+        # the bench unit runs with developer mode on (2026-12-08), and a start
+        # with it on rewrites the security log's file (12 KB, security_log's
+        # README "Flash writes at a start"). The release set boots as a
+        # customer's unit does, so r2's count of the boot's flash writes is
+        # the firmware's own: off before the flash. r4 puts it on for a build
+        # without a signed file, the restore puts it back as found
+        if not a.no_flash and self.found["fw_update"].get("developer_mode") is True:
+            self.dut.restart({"fw_update": {"developer_mode": False}})
+            run.metric("developer_mode_before_the_flash", "found on, switched off")
         self.dut.as_found()
         self.st0 = self.dut.get("/api/status")
 
@@ -389,6 +473,17 @@ class ReleaseTest:
         run.check("dut_up_after_flash", up is not None, "%s s" % (round(up, 1) if up else "never"))
         if up is None:
             raise pcbench.Bench("the DUT did not come back after the flash" + pcbench.GONE_HINT)
+        if self.first_use:
+            st = bench_login.state(self.base)
+            run.check("first_use_rules_in_force", st.get("mandatory") is True and st.get("required") is True,
+                      json.dumps({k: st.get(k) for k in ("mandatory", "required", "password_set", "setup")}))
+            if not st.get("password_set"):
+                code, doc = self.dut.api("/api/info")
+                run.check("nothing_is_answered_before_the_first_password", code == 401, "%s %s" % (code, str(doc)[:80]))
+        how, why = self.log_in()
+        run.metric("login", how)
+        if not run.check("logged_in", how in (("first", "known") if self.first_use else ("open", "known")), "%s %s" % (how, why)):
+            raise pcbench.Bench("no way past the unit's admin password")
         time.sleep(5)
         inf = self.dut.get("/api/info")
         hist = self.dut.get("/api/restart/history")
@@ -400,6 +495,9 @@ class ReleaseTest:
         run.check("fresh_boot_count_1", hist.get("boot_count") == 1, hist.get("boot_count"))
         self.dut.as_found()
         self.st0 = self.dut.get("/api/status")
+        # the restarts are counted from this start: r0 may have made one (developer
+        # mode off before the flash), and the flash started the unit's own count anew
+        self.dut.restarts = 0
 
     def r2_boot_health(self):
         run = self.run
@@ -454,6 +552,10 @@ class ReleaseTest:
         # submit a real one; the restore puts all three back as found
         changes = {"autopid": {"enabled": True}, "ha_webhooks": {"cli": not cli_found},
                    "script_engine": {"enabled": True}}
+        # developer mode off for a signed file (r10 uploads it: the unit must
+        # take it for its signature), on for a build without one
+        if "developer_mode" in self.found["fw_update"]:
+            changes["fw_update"] = {"developer_mode": not self.signed}
         b0 = self.dut.boot_count()
         t0 = time.time()
         self.dut.restart(changes)
@@ -493,7 +595,7 @@ class ReleaseTest:
         for g in groups:
             self.dut.api("/api/autopid/group", "POST", {"name": g, "enabled": False})
         time.sleep(2.5)
-        code, out = ssh(a.pi, "cd ~/wican && python3 -u tools/testbench/wifi/ws_live_test.py %s" % a.dut_ip, 100)
+        code, out = ssh(a.pi, self.on_the_pi("tools/testbench/wifi/ws_live_test.py", a.dut_ip), 100)
         open(os.path.join(a.logdir, "ws_live.log"), "w", encoding="utf-8").write(out)
         run.check("elm_over_ws_obd", "WS LIVE PASS" in out, out.strip().splitlines()[-1][:160] if out.strip() else "no output")
         for g in groups:
@@ -588,6 +690,15 @@ class ReleaseTest:
     def r10_ota_upload(self):
         a, run = self.a, self.run
         inf0 = self.dut.get("/api/info")
+        o = self.dut.get("/api/ota/status")
+        if self.signed:
+            # the unit checks and waives nothing: when it takes the file, it
+            # took it for the release key's signature
+            run.check("unit_takes_signed_firmware_only", o.get("signing") is True and o.get("unsigned_ok") is False,
+                      "signing %s, unsigned_ok %s" % (o.get("signing"), o.get("unsigned_ok")))
+        else:
+            run.check("unit_checks_signatures_developer_mode_on", o.get("signing") is True
+                      and o.get("unsigned_ok") is True, "signing %s, unsigned_ok %s" % (o.get("signing"), o.get("unsigned_ok")))
         b0 = self.dut.boot_count()
         t0 = time.time()
         code, txt = raw_post(self.base, "/api/ota/upload", self.image, "application/octet-stream", 300)
@@ -642,11 +753,72 @@ class ReleaseTest:
             raise Skip("BLE is disabled in the DUT's settings (the canonical bench set)")
         run.check("ble_advertising", bool(b.get("advertising")), json.dumps(b)[:160])
 
+    def r12w_chip_wake(self):
+        """Issue 1023, the device killer: until 2026-11-12 every wake pulsed
+        the OBD chip's reset 300 ms behind the sleep pin, inside the chip's
+        own wake-up boot, where a reset can destroy the chip's store. A real
+        sleep and a timed wake on the release image; the bring-up behind it
+        must have waited for READY and sent no reset pulse. No store write
+        here: the leg that fills the chip's store first is `test.ps1
+        chipwake`."""
+        run = self.run
+        if self.console is None:
+            raise Skip("no console: `sleep test` is typed there")
+        code, oc = self.dut.api("/api/obd_chip")
+        rs = oc.get("reset") if code == 200 and isinstance(oc, dict) else None
+        run.check("chip_wake_guard_in_the_image", isinstance(rs, dict) and "refused" in rs, json.dumps(rs)[:120])
+        run.check("chip_ready_before_the_wake", bool(isinstance(oc, dict) and oc.get("ready")),
+                  json.dumps({k: (oc or {}).get(k) for k in ("ready", "claim")}) if isinstance(oc, dict) else oc)
+        if not isinstance(rs, dict) or "refused" not in rs or not oc.get("ready"):
+            return                      # an image without the guard is not put to sleep
+        self.found["sleep_manager"] = self.dut.settings("sleep_manager")
+        if not self.found["sleep_manager"].get("enabled"):
+            self.dut.restart({"sleep_manager": {"enabled": True}})   # `sleep test` needs it on
+            time.sleep(3)
+        b0 = self.dut.boot_count()
+        with open(self.console_cmd, "w", encoding="utf-8") as f:
+            f.write("sleep test 12\n")
+        t0 = time.time()
+        took = self.wait_reboot(b0, 120)
+        run.check("chip_wake_slept_and_woke", took is not None, "%s s" % (round(took, 1) if took else "no reboot in 120"))
+        if took is None:
+            return
+        run.metric("chip_wake_cycle_s", round(time.time() - t0, 1))
+        oc = {}
+        t1 = time.time()
+        while time.time() - t1 < 40:
+            code, oc = self.dut.api("/api/obd_chip")
+            if code == 200 and isinstance(oc, dict) and oc.get("ready"):
+                break
+            time.sleep(1)
+        rs = oc.get("reset", {}) if isinstance(oc, dict) else {}
+        run.metric("chip_wake_ready_ms", rs.get("wake_ms"))
+        run.check("chip_wake_chip_ready", bool(isinstance(oc, dict) and oc.get("ready")), json.dumps(rs))
+        run.check("chip_wake_ready_settled", rs.get("wake_ready") is True, json.dumps(rs))
+        run.check("chip_wake_no_reset_pulse", rs.get("wake_pulsed") is False and rs.get("pulses") == 0,
+                  json.dumps(rs))
+        run.check("chip_wake_waited_the_chips_boot", 600 <= (rs.get("wake_ms") or 0) <= 1600,
+                  "%s ms behind the sleep pin (about 300 = the chip was not asleep)" % rs.get("wake_ms"))
+        run.check("chip_wake_no_pulse_asked_for", rs.get("refused") == 0, json.dumps(rs))
+        latched = [f.get("code") for f in self.dut.get("/api/faults").get("faults", [])
+                   if str(f.get("code", "")).startswith("obd_chip_")]
+        run.check("chip_wake_no_chip_fault_latched", not latched, ", ".join(latched))
+        boot = [ln for ln in self.dut.ring_lines() if "obd_chip:" in ln]
+        tail = boot[max(i for i, ln in enumerate(boot) if "chip awake" in ln or "chip not ready" in ln):] \
+            if any("chip awake" in ln or "chip not ready" in ln for ln in boot) else boot
+        run.check("chip_wake_log_has_no_chip_not_ready",
+                  not any("chip not ready" in ln or "soft reset not confirmed" in ln for ln in tail),
+                  [ln[-80:] for ln in tail[:3]])
+        code, hist = self.dut.api("/api/restart/history")
+        rec = (hist or {}).get("records", [{}])[0] if isinstance(hist, dict) else {}
+        run.check("chip_wake_restart_is_the_planned_wake", rec.get("source") == "sleep_mode",
+                  json.dumps({k: rec.get(k) for k in ("planned_reason", "source", "reason")}))
+
     def r13_closing(self):
         a, run = self.a, self.run
         # the Pi's audit submits a setting and restores it: two planned reboots
         code, out = self.counting_reboots(lambda: ssh(
-            a.pi, "cd ~/wican && python3 -u tools/testbench/system/stack_audit_test.py %s" % a.dut_ip, 200))
+            a.pi, self.on_the_pi("tools/testbench/system/stack_audit_test.py", a.dut_ip), 200))
         open(os.path.join(a.logdir, "stack_audit.log"), "w", encoding="utf-8").write(out)
         run.check("runtime_stack_audit", "STACK AUDIT PASS" in out,
                   out.strip().splitlines()[-1][:160] if out.strip() else "no output")
@@ -656,21 +828,31 @@ class ReleaseTest:
         self.dut.reset_check(run, self.st0)
         faults = self.dut.get("/api/faults")
         run.check("close_no_latched_faults", faults.get("faults") == [], json.dumps(faults)[:120])
+        # issue 1023: the chip's store intact, and the reset line not used. It
+        # is for a chip that does not answer; the release unit's chip answers
+        oc = self.dut.get("/api/obd_chip")
+        run.check("close_chip_store_not_damaged", oc.get("fw", {}).get("damaged") is False,
+                  json.dumps(oc.get("fw", {}))[:160])
+        rs = oc.get("reset", {})
+        run.check("close_reset_line_not_used", rs.get("pulses") == 0 and rs.get("refused") == 0,
+                  json.dumps(rs))
         st = self.dut.get("/api/status")
         run.metric("log_errors_at_close", st.get("health", {}).get("log_errors"))
         self.dut.passing_checks(run)
         self.stop_console()
         self.console_verdict()
-        psu = os.path.join(HERE, "..", "lib", "owon_psu.py")
+        psu = os.path.join(HERE, "..", "lib", "bench_psu.py")
         code, out = sh([sys.executable, psu, "status"], 40)
         m = re.search(r"(\d+) mA", out)
         if m:
             ma = int(m.group(1))
             run.metric("supply_ma_after", ma)
-            # awake: a station-only device without the dongle idles at 89 to 92 mA
-            # on this bench (the median of the helper's readings; 2026-11-02 read 89
-            # against a floor of 90), a parked or sleeping one at 47 to 54 mA
-            run.check("supply_current_awake_band", 75 <= ma <= 300, "%d mA" % ma)
+            # the DUT's own current at ECU sim v2's OBD pin 16 (2026-11-09; the
+            # first rig's supply fed a harness shared with the first simulator
+            # box and read 89 to 92 mA here): awake about 49 mA with the PC
+            # cable on the USB-C, which feeds part of the board; a parked or
+            # sleeping DUT sits well under the floor (testing/preflight.md)
+            run.check("supply_current_awake_band", 30 <= ma <= 300, "%d mA" % ma)
 
     def restore(self):
         """The settings as found, one submit when anything differs."""
@@ -678,20 +860,30 @@ class ReleaseTest:
         ap = self.found.get("autopid", {})
         hw = self.found.get("ha_webhooks", {})
         se = self.found.get("script_engine", {})
+        sm = self.found.get("sleep_manager", {})
+        fu = self.found.get("fw_update", {})
+        if "developer_mode" in fu:
+            changes["fw_update"] = {"developer_mode": fu["developer_mode"]}
         if "enabled" in ap:
             changes["autopid"] = {"enabled": ap["enabled"]}
         if "cli" in hw:
             changes["ha_webhooks"] = {"cli": hw["cli"]}
         if "enabled" in se:
             changes["script_engine"] = {"enabled": se["enabled"]}
+        if "enabled" in sm:
+            changes["sleep_manager"] = {"enabled": sm["enabled"]}
         try:
             cur_ap = self.dut.settings("autopid")
             cur_hw = self.dut.settings("ha_webhooks")
             cur_se = self.dut.settings("script_engine")
+            cur_sm = self.dut.settings("sleep_manager")
+            cur_fu = self.dut.settings("fw_update")
         except pcbench.Bench:
             return
         if changes and (cur_ap.get("enabled") != ap.get("enabled") or cur_hw.get("cli") != hw.get("cli")
-                        or cur_se.get("enabled") != se.get("enabled")):
+                        or cur_fu.get("developer_mode") != fu.get("developer_mode")
+                        or cur_se.get("enabled") != se.get("enabled")
+                        or ("enabled" in sm and cur_sm.get("enabled") != sm.get("enabled"))):
             t0 = time.time()
             self.dut.restart(changes)
             self.run.metric("restore_reboot_s", round(time.time() - t0, 1))
@@ -727,6 +919,7 @@ class ReleaseTest:
             "complete": not self.a.only and not self.a.no_flash,
             "flashed": not self.a.no_flash,
             "image_sha256": self.info.get("sha256"),
+            "signed_with": self.key if self.signed else None,
             "elf_id": self.info.get("elf_id"),
             "version": self.info.get("version"),
             "project": self.info.get("project_name"),
@@ -764,7 +957,7 @@ class ReleaseTest:
                "r3": self.r3_ui_api, "r4": self.r4_settings_round_trip, "r5": self.r5_obd,
                "r6": self.r6_can, "r7": self.r7_mqtt, "r8": self.r8_ha_webhook,
                "r9": self.r9_updater, "r10": self.r10_ota_upload, "r11": self.r11_writers,
-               "r12": self.r12_ble, "r13": self.r13_closing}
+               "r12": self.r12_ble, "r12w": self.r12w_chip_wake, "r13": self.r13_closing}
         try:
             for sid, title, budget in STEPS:
                 if sid == "r1" and (not self.selected("r0") or self.run.failed_in("r0")):
@@ -802,6 +995,9 @@ class ReleaseTest:
               % (len(self.run.checks) - len(failed), len(failed), len(self.skips), total, a.cap_s))
         if failed:
             print("  failed: " + "; ".join("%s %s" % (c[0], c[1]) for c in failed)[:600])
+        if bench_login.password():
+            print("NOTE: the unit asks for its admin password now (kept in %s). The other benches need a plain build on "
+                  "it: testing/release.md" % bench_login.password_file(a.record_dir))
         print("%s %s" % (VERDICT, verdict))
         return 0 if verdict == "PASS" else 1
 

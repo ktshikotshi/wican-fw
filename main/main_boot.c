@@ -20,6 +20,7 @@
 #include "bridge_manager.h"
 #include "can_manager.h"
 #include "cmdline_manager.h"
+#include "data_logger.h"
 #include "dev_status_manager.h"
 #include "event_manager.h"
 #include "flash_jobs.h"
@@ -225,6 +226,8 @@ void main_boot_health_report(void)
     cap_check("cmdline", used, cap);
     log_manager_sinks_capacity(&used, &cap);
     cap_check("log_sinks", used, cap);
+    log_manager_levels_capacity(&used, &cap);
+    cap_check("log_levels", used, cap);
     bridge_manager_capacity(&eu, &ec, &tu, &tc);
     cap_check("bridge_ep", (size_t)eu, (size_t)ec);
     cap_check("bridge_tr", (size_t)tu, (size_t)tc);
@@ -249,6 +252,10 @@ void main_boot_health_report(void)
     cap_check("ip4_routes", used, cap);
     restart_tracker_hooks_capacity(&used, &cap);
     cap_check("rt_hooks", used, cap);
+    /* the logger's name table (issue #1107): at boot it holds what a carried
+       record still points at; `GET /api/logger` has its live numbers */
+    data_logger_capacity(&used, &cap);
+    cap_check("logger_names", used, cap);
 
     printf("WICAN FAULTS active=%d\n",
            dev_status_manager_faults(NULL, 0));

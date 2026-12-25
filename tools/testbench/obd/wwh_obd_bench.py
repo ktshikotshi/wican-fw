@@ -39,7 +39,11 @@ Legs:
   w10 back on the OBD-II simulator with no user action; then the same car
       on 29-bit ids: its ECU is told apart and a DTC scan reads it
   restore: the bench's vehicles forgotten, the store, the tables, every
-  setting and the simulator as found.
+  setting and the simulator as found; the chip's own protocol store too
+  (since 2026-11-19: a WWH truck's detection saves 9 in the chip and
+  nothing of the unit puts the car's 6 back, because the car's record still
+  says the chip holds 6; one ATSP through the wire probe, read back by the
+  bring-up of the restore's last restart, `restored_chip_store`).
   across the run (read after every job, before every restart, after every
   leg): no E line of the feature's tags; the stack headroom of the detection
   job, the vehicle writer, the DTC job and the poller, and the internal
@@ -47,10 +51,20 @@ Legs:
 
 Verdict: `WWH OBD PASS`. Run on the PC (IDF venv python; python-can +
 can-isotp):
-  python wwh_obd_bench.py [host[:port]] [--pcan PCAN_USBBUS2]
+  python wwh_obd_bench.py [host[:port]] [--pcan PCAN_USBBUS1]
                           [--only w1,w2,...] [--logdir DIR]
 `--only` runs some legs and says `WWH OBD PARTIAL PASS` (w1 is always run:
 the later legs need its vehicle).
+
+Another vehicle on the plug is a power-on (2026-12-10, GitHub issue #1126):
+the unit looks for the vehicle after a power-on only and takes the one it
+identified as the vehicle on the plug for as long as it keeps its supply. So
+every boot that is to MEET a vehicle (w1, w7, w8 twice, w9, w10 three times,
+and the restore's way back to the car) is a cut of the bench supply
+(cold_start, lib/bench_psu.py), which is what moving the unit from one plug
+to the next is. The boots that are to find the SAME vehicle again without a
+look (w5) stay restarts. With restarts throughout, the truck of w1 never
+became the current car.
 """
 import json
 import os
@@ -65,13 +79,14 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "lib"))
 import bench_bus  # noqa: E402
-from pcbench import unplanned_boots  # noqa: E402
+import bench_psu  # noqa: E402
+from pcbench import Dut, boots_settled, unplanned_boots  # noqa: E402
 
 ACTOR = os.path.join(HERE, "..", "actors", "pcan_wwh_ecu.py")
 PY = sys.executable
 
 DUT = "localhost:8081"
-PCAN = "PCAN_USBBUS2"
+PCAN = os.environ.get("WICAN_PCAN_DUT", "PCAN_USBBUS1")
 ONLY = []
 LOGDIR = tempfile.gettempdir()
 args = sys.argv[1:]
@@ -124,7 +139,11 @@ INT_MIN_FREE_B = 20 * 1024
 
 fails = []
 metrics = []
+st_start = [None]               # /api/status as found (main)
 restarts = [0]
+cuts = []                       # power_on(): the status on both sides of each cut
+cut_notes = []                  # unplanned boots the tracker named before a cut
+psu_box = [None]                # the bench supply, opened at the first cut
 ring0 = set()                   # the log ring's lines as found
 seen_e = set()                  # E lines of OWN_TAGS during the run
 stack_min = {}                  # job / task -> least headroom seen, bytes
@@ -213,12 +232,16 @@ def restart(changes=None):
     time the DUT answered again."""
     sweep()                     # this boot's task list and heap floor end here
     changed = [n for n, v in (changes or {}).items() if stage(n, v)]
+    return reboot("/api/settings/submit" if changed else "/api/restart")
+
+
+def reboot(route):
     b0 = boot_count()
     if b0 is None:
         raise Bench("no boot_count before a restart")
     t0 = time.time()
     # the reply can lose to the restart
-    api("/api/settings/submit" if changed else "/api/restart", "POST", {})
+    api(route, "POST", {})
     time.sleep(3)
     while time.time() - t0 < 150:
         b = boot_count()
@@ -227,6 +250,44 @@ def restart(changes=None):
             return time.time()
         time.sleep(0.5)
     raise Bench("the DUT did not come back within 150 s of a restart")
+
+
+def power_on(why, hold_s=4.0):
+    """A real power-on: the bench supply off for `hold_s` seconds and on
+    again. The boot behind it looks for the vehicle (the module's head note).
+    The cut empties the log ring and the unit counts its boots from 1 again:
+    the ring is swept before it, and the closing check settles the counts at
+    every cut (pcbench.boots_settled). Returns the time the DUT answered."""
+    sweep()
+    before = get("/api/status")
+    base = cuts[-1]["after"] if cuts else st_start[0]
+    lost = unplanned_boots(api("/api/restart/history", timeout=15)[1],
+                           (base or {}).get("boot_count", 0))
+    if lost:
+        cut_notes.append(f"before the power-on for {why}{lost}")
+    if psu_box[0] is None:
+        psu_box[0] = bench_psu.open_psu(verbose=False)
+    psu_box[0].hold_off(hold_s)
+    end = time.time() + 150
+    while time.time() < end:
+        code, st = api("/api/status", timeout=4)
+        if code == 200 and isinstance(st, dict) and isinstance(st.get("boot_count"), int):
+            cuts.append({"why": why, "before": before, "after": st, "restarts": restarts[0]})
+            return time.time()
+        time.sleep(1)
+    raise Bench(f"the DUT did not come back within 150 s of the power-on for {why}")
+
+
+def cold_start(changes=None, why="another vehicle on the plug"):
+    """Stage `changes`, submit them when something changed (one restart: a
+    power-on does not submit), then power_on(). Returns the time the DUT
+    answered behind the cut."""
+    sweep()
+    changed = [n for n, v in (changes or {}).items() if stage(n, v)]
+    if changed:
+        reboot("/api/settings/submit")
+        time.sleep(4)           # that boot's own writes are not cut short
+    return power_on(why)
 
 
 def uptime_s():
@@ -456,13 +517,15 @@ def rows_by_cmd(doc):
 
 
 def leg_w1(actor):
-    """A vehicle the store has never seen, found with nobody asking."""
+    """A vehicle the store has never seen, found with nobody asking: the
+    unit as it comes up on that vehicle's plug (a power-on)."""
     actor.start("truck", ["--id-format", "29", "--ecu", "0x00", "--ecu2",
                           "0x3D", "--set", TRUCK_SET] + TRUCK_DTCS)
-    restart({"autopid": {"enabled": True, "std_protocol": "0",
-                         "dtc_enabled": True, "dtc_allow_clear": False,
-                         "dtc_pending": True, "dtc_permanent": True,
-                         "dtc_protocol": "obd", "dtc_scan_period_min": 0}})
+    cold_start({"autopid": {"enabled": True, "std_protocol": "0",
+                            "dtc_enabled": True, "dtc_allow_clear": False,
+                            "dtc_pending": True, "dtc_permanent": True,
+                            "dtc_protocol": "obd", "dtc_scan_period_min": 0}},
+               "w1: the unit on the truck's plug")
     e, held = wait_car(TRUCK, 90)
     check("w1_found_by_itself", held, f"current car {e.get('key')}")
     st = wait_detection(60)
@@ -659,6 +722,8 @@ def leg_w4(actor):
 
 
 def leg_w5(actor):
+    # a restart, not a power-on: the truck is the vehicle the unit identified
+    # and it kept its supply, so it is back without a look
     restart({"autopid": {"dtc_allow_clear": True}})
     e, held = wait_car(TRUCK, 30)
     v, up = wait_value("EngineRPM", 40)
@@ -708,7 +773,7 @@ def leg_w7(actor):
     actor.start("car11", ["--id-format", "11", "--ecu", "0x00", "--vin",
                           CAR11, "--no-f810", "--set", "rpm=2100,speed=50",
                           "--dtcs", ""])
-    restart()
+    cold_start(why="w7: the unit on the 11-bit car's plug")
     e, held = wait_car(CAR11, 90)
     st = wait_detection(60)
     e = current_car()
@@ -747,7 +812,7 @@ def leg_w8(actor):
     # 5A turns up well after the detection (about 35 s after the actor start)
     actor.start("sprinter", ["--sprinter", "--late-5a", "70", "--dtcs", ""])
     t_actor = time.time()
-    restart()
+    cold_start(why="w8: the unit on the van's plug")
     e, held = wait_car(SPRINTER, 90)
     st = wait_detection(60)
     e = current_car()
@@ -788,8 +853,10 @@ def leg_w8(actor):
           and st1.get("polls_failed", 0) == st0.get("polls_failed", 0),
           f"rpm {vals.get('EngineRPM')}, {len(to_5a)} requests reached 5A")
 
-    # the next boot meets four ECUs: the same van, nothing detected anew
-    restart()
+    # the next look meets four ECUs: the same van, nothing detected anew. A
+    # look is a power-on: after a restart the van is taken as given, and its
+    # record keeps the three ECUs of the first look until the next power-on
+    power_on("w8: the van's next power-on, four ECUs awake")
     e, held = wait_car(SPRINTER, 40)
     v, _ = wait_value("EngineRPM", 40)
     time.sleep(3)
@@ -822,7 +889,10 @@ def leg_w9(actor):
                              "--dtcs", ""])
     time.sleep(2.5)
     e0 = actor.bus_errors()
-    restart({"autopid": {"enabled": True}})
+    # the boot that kept the supply (the submit) polls the van's rows through
+    # the bus guard on this live bus, then the power-on meets the truck: the
+    # adapter's count below covers both
+    cold_start({"autopid": {"enabled": True}}, "w9: the unit on the 250k truck's plug")
     e, held = wait_car(TRUCK250, 90)
     st = wait_detection(60)
     e = current_car()
@@ -862,7 +932,7 @@ def leg_w10(actor, found_car):
     ids (the chip prints such an id as four byte tokens)."""
     actor.stop()
     sim(id_format="11bit", enabled=True, bitrate=500)
-    restart({"autopid": {"enabled": True}})
+    cold_start({"autopid": {"enabled": True}}, "w10: the unit back on the OBD-II car's plug")
     e, held = wait_car(found_car, 60)
     v, up = wait_value("EngineRPM", 40)
     check("w10_back_on_the_obd2_car",
@@ -880,8 +950,10 @@ def leg_w10(actor, found_car):
           json.dumps({k: rep.get(k) for k in ("valid", "protocol", "stored",
                                               "error")}))
 
+    # the car's ids change under the unit: the record follows at the next
+    # look, which is a power-on (a restart keeps the record as it is)
     sim(id_format="29bit")
-    restart()
+    power_on("w10: the car on 29-bit ids")
     e, held = wait_car(found_car, 60)
     v, _ = wait_value("EngineRPM", 40)
     time.sleep(3)
@@ -899,7 +971,7 @@ def leg_w10(actor, found_car):
           json.dumps({k: rep.get(k) for k in ("valid", "stored", "error",
                                               "sources")}))
     sim(id_format="11bit")
-    restart()
+    power_on("w10: the car back on 11-bit ids")
     e, held = wait_car(found_car, 60)
     wait_value("EngineRPM", 40)
     time.sleep(3)
@@ -925,6 +997,7 @@ def main():
 
     # ---- as found ----------------------------------------------------------------
     st0 = get("/api/status")
+    st_start[0] = st0
     found = {"autopid": settings("autopid"),
              "can_manager": settings("can_manager")}  # w9 needs Automatic
     found_sim = bench_bus.sim_get("ecu_sim", SIM)
@@ -934,13 +1007,15 @@ def main():
     found_car = found_store["current"]
     found_proto = current_car().get("protocol")
     found_cfg = get("/api/autopid/config")
+    chip = Dut(DUT)
+    found_chip = chip.chip_store()
     code, f0 = api("/api/faults")
     print(f"DUT {DUT}: boot_count {st0.get('boot_count')}, unexpected_resets "
           f"{st0.get('unexpected_resets')}, version {st0.get('version')}")
     print(f"as found: autopid enabled={found['autopid'].get('enabled')} "
           f"dtc_enabled={found['autopid'].get('dtc_enabled')}, store "
           f"{json.dumps(found_store)}")
-    print(f"as found: simulator {json.dumps(found_sim)}")
+    print(f"as found: simulator {json.dumps(found_sim)}, the chip's stored protocol {found_chip}")
     if not found_car:
         print("the bench needs the OBD-II car in the store as found "
               "(leg w10 returns to it)")
@@ -976,8 +1051,10 @@ def main():
             cur = current_car()
             if cur.get("key") != found_car or \
                     cur.get("protocol") != found_proto:
-                # the store learns from the car: let it meet the car as found
-                restart({"autopid": {"enabled": True}})
+                # the store learns from the car: let it meet the car as
+                # found, which takes a power-on (after a restart the unit
+                # keeps the vehicle it identified last, a bench vehicle)
+                cold_start({"autopid": {"enabled": True}}, "the restore: back on the car as found")
                 wait_car(found_car, 60)
                 end = time.time() + 40
                 while current_car().get("protocol") != found_proto and \
@@ -989,12 +1066,19 @@ def main():
                 code, r = api("/api/autopid/config", "PUT", found_cfg)
                 if code != 200:
                     raise Bench(f"PUT config back: {code} {r}")
+            chip_moved = found_chip is not None and chip.chip_store() != found_chip
+            chip_written = chip_moved and chip.chip_store_write(found_chip)
             back = {n: found[n] for n in found if settings(n) != found[n]}
-            if back:
-                restart(back)
+            if back or chip_moved:
+                restart(back)       # a plain restart when no setting differs
             now = {n: settings(n) for n in found}
             check("restored_settings", now == found,
                   "" if now == found else json.dumps(now))
+            chip_now = chip.chip_store()
+            check("restored_chip_store", chip_now == found_chip,
+                  f"{found_chip} as found, {chip_now} now"
+                  + ("; put back with one ATSP through the wire probe" if chip_written else "")
+                  + ("; the wire probe's ATSP was not answered OK" if chip_moved and not chip_written else ""))
             sv = store_view(vehicles())
             check("restored_vehicle_store", sv == found_store,
                   "" if sv == found_store else json.dumps(sv))
@@ -1008,16 +1092,12 @@ def main():
             code, f1 = api("/api/faults")
             check("no_new_fault", f1 == f0, json.dumps(f1)[:300])
             st1 = get("/api/status")
-            check("no_unexpected_reset",
-                  st1.get("unexpected_resets") == st0.get("unexpected_resets")
-                  and st1.get("boot_count") - st0.get("boot_count")
-                  == restarts[0],
-                  f"unexpected_resets {st0.get('unexpected_resets')} -> "
-                  f"{st1.get('unexpected_resets')}, boot_count +"
-                  f"{st1.get('boot_count') - st0.get('boot_count')} for "
-                  f"{restarts[0]} restarts"
+            ok, _boots, text = boots_settled(st0, st1, cuts, restarts[0])
+            since = cuts[-1]["after"] if cuts else st0
+            check("no_unexpected_reset", ok,
+                  text + "".join("; " + x for x in cut_notes)
                   + unplanned_boots(api("/api/restart/history", timeout=15)[1],
-                                    st0.get("boot_count", 0)))
+                                    since.get("boot_count", 0)))
             sweep()
             new_e = sorted(seen_e)
             check("no_own_E_lines", not new_e, " | ".join(new_e)[:400])

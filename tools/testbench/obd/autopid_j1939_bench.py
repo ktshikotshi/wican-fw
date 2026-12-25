@@ -15,11 +15,35 @@ actor (actors/pcan_j1939_truck.py) at 250 kbit/s, the ECU simulator as the
 ACK source with its own ECU off (a listen-only DUT does not acknowledge),
 the Pi's broker (mosquitto_sub over ssh). Every DUT change is restored.
 
+ECU sim v2's K-line and J1850 ECUs are off for the run and go back on in the
+restore, before the unit's last restart (pcbench.restore_bus_and_store). With
+them on, the simulator is the car on those pins even while it only
+acknowledges on CAN. Run as committed on 2026-11-19 (and the same on
+2026-11-16): leg a1's detection, on the truck's 250 kbit/s bus, found the
+simulator's car on J1850 VPW instead of the truck (`protocol_detected 2`,
+`ecus 10:183F8003`), stored protocol 2 for the bench car and saved 2 in the
+chip; the restore compared the store by its keys and passed. The restore now
+compares every car with its protocol, 25 s into the unit's last boot, and
+puts the chip's store back as found (one ATSP through the wire probe) when a
+detection moved it. The unit goes off the bus before the bus becomes the
+truck's (Dut.off_the_bus: shown on the EU truck stage, where a unit left
+polling as found put the truck's adapter bus-off before the unit's first
+restart).
+
+Leg a3 reads the snapshot on the broker: the bench adds a destination row
+for it (`bench_mqtt`, ~/autopid every 2 s) when the unit has none, and the
+restore takes it out again.
+
 Legs:
   a1  detection with the native bus OFF (a new device): the job samples the
       bus, says `dialect j1939`, `j1939_listening false`, `bus_kbps 250`,
       stores the truck by the fingerprint of its controllers with the rows
       of the groups heard (the UI stages the listener from this result)
+  a1b behind a1, the listener on in ACTIVE mode (one restart: a boot that
+      kept the supply, the truck stored without its VIN). The unit listens
+      for the VIN and asks nobody: the truck, which sends its VIN on request
+      only in this leg, counts no Request for it in 45 s, and the truck stays
+      stored without its VIN (2026-12-10: a watch that asked was red here)
   a2  the listener on (one restart, as the UI would do): first contact
       finds the stored truck by itself (no detection job), learns its VIN
       from the broadcast; every stored row publishes the truck's value, the
@@ -45,7 +69,7 @@ Fails on an unexpected reset, a new fault, an E line of the tags autopid /
 j1939 / can_manager, a task under 512 B of headroom, a heap floor under
 20 KB. By hand:
   python autopid_j1939_bench.py [localhost:8081] [--elm localhost:35001]
-         [--pcan PCAN_USBBUS2] [--only a1,a2] [--logdir DIR]
+         [--pcan PCAN_USBBUS1] [--only a1,a2] [--logdir DIR]
 """
 import json
 import os
@@ -60,11 +84,11 @@ sys.path.insert(0, os.path.join(HERE, "..", "lib"))
 import bench_bus  # noqa: E402
 import benchlib as bl  # noqa: E402
 import j1939_ref as J  # noqa: E402
-from pcbench import Actor, Bench, Dut, Run  # noqa: E402
+from pcbench import Actor, Bench, Dut, Run, restore_bus_and_store  # noqa: E402
 
 DUT_HOST = "localhost:8081"
 ELM_HOST = "localhost:35001"
-PCAN = "PCAN_USBBUS2"
+PCAN = os.environ.get("WICAN_PCAN_DUT", "PCAN_USBBUS1")
 ONLY = []
 LOGDIR = tempfile.gettempdir()
 args = sys.argv[1:]
@@ -81,7 +105,7 @@ while i < len(args):
     else:
         DUT_HOST = args[i]; i += 1
 
-ALL_LEGS = ["a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8"]
+ALL_LEGS = ["a1", "a1b", "a2", "a3", "a4", "a5", "a6", "a7", "a8"]
 VIN = "1WCANJ1939TRUCK01"
 TWIN = 0x11
 THREE_ARG = "110-0-5,3226-4-1,520192-31-126"
@@ -103,18 +127,22 @@ bus_kbps = [0]
 
 def sim_ack_only(kbps):
     """The simulator as the ACK source at `kbps`, its own ECU off (its
-    controller keeps the bitrate it LAST ran at: on at that bitrate first)."""
+    controller keeps the bitrate it LAST ran at: on at that bitrate first),
+    and off the K-line and J1850 pins until the restore."""
     if bus_kbps[0] == kbps:
         return
-    bench_bus.sim_set(bitrate=kbps, enabled=True)
-    bench_bus.sim_set(enabled=False)
+    bench_bus.sim_ack_only(kbps)
     bus_kbps[0] = kbps
 
 
-def start_truck(tag, extra=()):
+def start_truck(tag, extra=(), unasked=True):
+    """`unasked`: the truck sends its on-request groups and its VIN every 2 s
+    by itself, as a truck does whose own controllers ask for them. Without
+    it they come on a Request only."""
     truck.start(tag, ["--pcan", PCAN, "--bitrate", "250", "--vin", VIN,
-                      "--twin", hex(TWIN), "--on-request-period", "2",
-                      "--dtcs", THREE_ARG, "--lamps", "mil=1,awl=1"]
+                      "--twin", hex(TWIN), "--dtcs", THREE_ARG,
+                      "--lamps", "mil=1,awl=1"]
+                + (["--on-request-period", "2"] if unasked else [])
                 + list(extra))
 
 
@@ -154,6 +182,18 @@ def current_car():
 
 def forget(key):
     return dut.api("/api/autopid/vehicles/" + key, "DELETE")[0]
+
+
+# the destination row of leg a3's broker check, added when the unit has none
+BROKER_ROW = {"name": "bench_mqtt", "type": "mqtt", "url": "~/autopid", "period_s": 2}
+
+
+def snapshot_row(dd):
+    """True when a row of the unit's destinations publishes the snapshot to
+    the broker's ~/autopid topic."""
+    return bool(dd.get("enabled", True)) and any(
+        r.get("type", "mqtt") == "mqtt" and r.get("enabled", True)
+        and r.get("url", "") in ("", "~/autopid") for r in dd.get("destinations", []))
 
 
 def truck_entry():
@@ -336,8 +376,13 @@ def leg_a1():
               json.dumps({k: e.get(k) for k in ("key", "dialect", "j1939", "protocol",
                                                 "vin", "ecus", "std_supported")}))
     ecus = e.get("ecus", "")
+    # as a set: the sample lists the sources in the order their frames arrive
+    # (the twin's frame goes out right behind the truck's own), and the car's
+    # key is made from a sorted copy. Until 2026-11-27 the check wanted source
+    # 0 first, and was red the one run in which the window opened between the
+    # two frames (`11:00000000,0:00000000`, the same key `fp:b84d5512`)
     run.check("a1_controllers_are_the_responder_set",
-              ecus.startswith("0:") and ",11:" in ecus.upper(), ecus)
+              sorted(x.split(":")[0].upper() for x in ecus.split(",") if x) == ["0", "11"], ecus)
     code, cfg = dut.api("/api/autopid/config")
     pgn_rows = [p for p in (cfg.get("pids", []) if isinstance(cfg, dict) else [])
                 if str(p.get("cmd", "")).upper().startswith("PGN:")]
@@ -351,21 +396,72 @@ def leg_a1():
     truck.stop()
 
 
+def leg_a1b():
+    """Behind a1, J1939 in active mode: a boot that kept the supply with a
+    truck stored without its VIN listens for the VIN and asks nobody.
+
+    The rule of 2026-12-10 (GitHub issue #1126): at a boot that kept the
+    supply the unit sends no request of its own to find out about the car.
+    The watch for a VIN that is still owed went through the same function the
+    detection uses, and that one asks for the VIN (a Request for PGN 65260 to
+    everybody, once per 30 s) when the J1939 mode is `active`: found by
+    review that day, red here on the build before the fix (one Request for
+    PGN FEEC from the unit's address F9 to everybody inside the 45 s, and the
+    VIN learned from its answer). Active mode itself still sends what it
+    always sends: the address claim, and the Requests of ticked rows whose
+    groups come on request."""
+    start_truck("a1b", unasked=False)
+    mark = truck.mark()
+    dut.restart({"can_manager": {"enabled": True, "baud": "250", "silent": False},
+                 "j1939": {"enabled": True, "mode": "active"}})
+    doc = wait_for("the address claimed", 20,
+                   lambda: (lambda j: j if j.get("mode") == "active"
+                            and (j.get("claim") or {}).get("state") == "claimed" else None)(
+                                dut.get("/api/j1939")))
+    run.check("a1b_active_mode_with_an_address", True,
+              json.dumps({"mode": doc.get("mode"), "claim": (doc.get("claim") or {}).get("state")}))
+    wait_for("the watch's own line", 20,
+             lambda: [ln for ln in dut.ring_lines() if "stored without its VIN" in ln])
+    # a watch that asks does so at its first look and 30 s later
+    time.sleep(45)
+    reqs = [e for e in truck.events("TRUCK ", mark) if e.get("ev") == "request"]
+    vin_reqs = [e for e in reqs if e.get("pgn") == f"{J.PGN_VI:04X}"]
+    run.metric("a1b_requests_for_the_vin_in_45_s", len(vin_reqs))
+    run.metric("a1b_requests_of_the_rows_in_45_s", len(reqs) - len(vin_reqs))
+    run.check("a1b_the_unit_asked_nobody_for_the_vin", not vin_reqs,
+              f"{len(vin_reqs)} Request(s) for PGN {J.PGN_VI:04X}: {json.dumps(vin_reqs)[:200]}")
+    e = current_car()
+    run.check("a1b_the_truck_is_still_stored_without_its_vin",
+              e.get("key") == truck_key[0] and e.get("vin") == "" and e.get("dialect") == "j1939",
+              json.dumps({k: e.get(k) for k in ("key", "vin", "dialect")}))
+    st = dut.get("/api/autopid/std_scan")
+    run.check("a1b_no_detection_job", st.get("status") != "running", json.dumps(st)[:160])
+    truck.stop()
+
+
 def leg_a2():
-    """The listener on: first contact by itself, the rows ticked (a detection
-    stores them off), every row live, the chip untouched."""
+    """The listener on: the VIN learned by itself, the rows ticked (a detection
+    stores them off), every row live, the chip untouched.
+
+    Behind a1 this boot kept the supply and the truck is the car the unit
+    identified, so nothing is looked for (2026-12-10, GitHub issue #1126):
+    the one thing still owed is the VIN, which a1's detection with the
+    listener off could not hear, and the unit listens for it (the first
+    firmware of that day did not: red at 09:55, "the truck current with its
+    VIN: not within 60 s"). a2 alone is a unit moved to an unknown truck:
+    main() makes that boot a power-on."""
     start_truck("a2")
     t_restart = dut.restart({"can_manager": {"enabled": True, "baud": "250",
                                              "silent": True},
-                             "j1939": {"enabled": True}})
+                             "j1939": {"enabled": True, "mode": "listen"}})
     code, j = dut.api("/api/j1939")
     run.check("a2_listener_up", code == 200 and j.get("state") == "listening",
               json.dumps(j)[:120])
     tx0 = chip_tx()
     scan_ts0 = dut.get("/api/autopid/std_scan").get("ts")
-    # first contact: the stored truck becomes current without a detection job
-    # (a2 alone: the first contact finds an unknown truck and the detection
-    # job stores it; either way the VIN is learned from the broadcast)
+    # the stored truck stays current without a detection job (a2 alone: the
+    # first contact behind the power-on finds an unknown truck and the
+    # detection job stores it; either way the VIN is learned from the broadcast)
     e = wait_for("the truck current with its VIN", 60,
                  lambda: (lambda c: c if c.get("dialect") == "j1939" and c.get("vin") == VIN else None)(current_car()))
     run.metric("a2_vin_learned_s", round(time.time() - t_restart, 1))
@@ -602,11 +698,16 @@ def leg_a8():
     run.check("a8_nothing_new_published", pub == 0, f"{pub} publications in 30 s of silence")
     run.check("a8_rows_still_looked_at", s1.get("passive_ok", 0) > s0.get("passive_ok", 0),
               f"passive_ok {s0.get('passive_ok')} -> {s1.get('passive_ok')}")
+    # the truck's values: a GPS receiver on the unit (the ESPNetLink's fix,
+    # published as gps_* parameters every two seconds) is not the truck and
+    # goes on, which failed both checks on 2026-11-16 (min age 276 ms)
+    mine = [n for n in p0 if not n.startswith("gps_")]
     same = all(p1.get(n, {}).get("value") == p0.get(n, {}).get("value")
-               and p1.get(n, {}).get("ts_us") == p0.get(n, {}).get("ts_us") for n in p0)
+               and p1.get(n, {}).get("ts_us") == p0.get(n, {}).get("ts_us") for n in mine)
     run.check("a8_values_keep_their_last_reading_and_time", same)
     now_us = s1.get("now_us", 0)
-    ages = [(now_us - p1[n]["ts_us"]) / 1000 for n in p1 if isinstance(p1[n].get("ts_us"), (int, float))]
+    ages = [(now_us - p1[n]["ts_us"]) / 1000 for n in p1
+            if not n.startswith("gps_") and isinstance(p1[n].get("ts_us"), (int, float))]
     run.check("a8_values_are_old_now", bool(ages) and min(ages) >= 30000,
               f"min age {round(min(ages)) if ages else None} ms")
 
@@ -617,11 +718,16 @@ def main():
     if unknown or not legs:
         print(f"unknown leg(s) {unknown}; legs: {' '.join(ALL_LEGS)}")
         return 2
+    if "a1b" in legs and "a1" not in legs:
+        print("leg a1b needs a1 in front of it (the truck stored without its VIN)")
+        return 2
 
     # ---- as found -----------------------------------------------------------------
     st0 = dut.get("/api/status")
-    found = {n: dut.settings(n) for n in ("can_manager", "j1939", "autopid")}
+    found = {n: dut.settings(n) for n in ("can_manager", "j1939", "autopid", "data_destinations")}
     found_sim = bench_bus.sim_get("ecu_sim")
+    found_precan = bench_bus.sim_precan()
+    found_chip = dut.chip_store()
     # a truck left behind by an aborted run: its VIN, or a J1939 car whose
     # controller set starts at source 0 (the bench's truck)
     for e in list(vehicles().get("vehicles", [])):
@@ -638,24 +744,45 @@ def main():
           f"{st0.get('unexpected_resets')}, version {st0.get('version')}")
     print(f"as found: {json.dumps({n: {k: found[n].get(k) for k in ('enabled', 'baud', 'silent', 'pause_mode', 'dtc_enabled') if k in found[n]} for n in found})}")
     print(f"as found: simulator {json.dumps(found_sim)}, current car {found_car}")
+    found_view = dut.store_view()
+    print(f"as found: the simulator's K-line and J1850 ECUs {json.dumps(found_precan)}, the vehicle store "
+          f"{json.dumps(found_view)}, the chip's stored protocol {found_chip}")
     dut.as_found()
+
+    # leg a3 reads the snapshot on the broker: a row that publishes it, for the run
+    first_boot = {}
+    if "a3" in legs and not snapshot_row(found["data_destinations"]):
+        rows = list(found["data_destinations"].get("destinations", []))
+        if len(rows) < 8:
+            first_boot["data_destinations"] = {"enabled": True, "destinations": rows + [BROKER_ROW]}
+            print("no destination row publishes the snapshot as found: bench_mqtt added for the run")
 
     done = 0
     try:
+        # the unit off the bus before the bus becomes the truck's (shown on
+        # the EU truck stage, 2026-11-19: Dut.off_the_bus)
+        if dut.off_the_bus():
+            print("the unit polled or drove the bus as found: taken off it while it becomes the truck's")
         sim_ack_only(250)
         # the truck runs before the DUT boots: a live bus at the first look
         start_truck("pre")
         if legs[0] == "a1":
             # a new device: the native bus off, polling on, the chip's protocol search
-            dut.restart({"can_manager": {"enabled": False}, "j1939": {"enabled": False},
-                         "autopid": {"enabled": True, "std_protocol": "0", "pause_mode": "requests_only",
-                                     "dtc_enabled": False, "dtc_allow_clear": False}})
+            dut.restart(dict(first_boot, **{
+                "can_manager": {"enabled": False}, "j1939": {"enabled": False},
+                "autopid": {"enabled": True, "std_protocol": "0", "pause_mode": "requests_only",
+                            "dtc_enabled": False, "dtc_allow_clear": False}}))
             time.sleep(8)       # the chip's probes of a new vehicle go first
         else:
-            dut.restart({"can_manager": {"enabled": True, "baud": "250", "silent": True},
-                         "j1939": {"enabled": True},
-                         "autopid": {"enabled": True, "std_protocol": "0", "pause_mode": "requests_only",
-                                     "dtc_enabled": False, "dtc_allow_clear": False}})
+            # without a1 the store does not know the truck: the unit meets it
+            # as a unit moved from the car to the truck does, behind a
+            # power-on (after a restart it takes the bench car as given)
+            dut.cold_start(dict(first_boot, **{
+                "can_manager": {"enabled": True, "baud": "250", "silent": True},
+                "j1939": {"enabled": True},
+                "autopid": {"enabled": True, "std_protocol": "0", "pause_mode": "requests_only",
+                            "dtc_enabled": False, "dtc_allow_clear": False}}),
+                "the unit moved from the car to a truck the store does not know")
         for leg in legs:
             print(f"--- {leg}", flush=True)
             legs_run.append(leg)
@@ -686,23 +813,15 @@ def main():
                 code, r = dut.api("/api/autopid/config", "PUT", found_cfg)
                 if code != 200:
                     raise Bench(f"PUT config back: {code} {r}")
-            now = {n: dut.settings(n) for n in found}
-            if now != found:
-                dut.restart(found)
-            if bench_bus.sim_get("ecu_sim") != found_sim:
-                bench_bus.sim_set(bitrate=found_sim["bitrate"], id_format=found_sim["id_format"],
-                                  enabled=True)
-                bench_bus.sim_set(enabled=found_sim["enabled"])
-            now = {n: dut.settings(n) for n in found}
-            run.check("restored_settings", now == found, "" if now == found else json.dumps(now)[:300])
-            sv = vehicles()
-            same_store = sorted(e["key"] for e in sv.get("vehicles", [])) == \
-                sorted(e["key"] for e in found_store.get("vehicles", [])) and sv.get("current") == found_car
-            run.check("restored_vehicle_store", same_store, "" if same_store else json.dumps(sv)[:300])
+            # the simulator first, the unit's last restart behind it
+            restore_bus_and_store(dut, run, found, found_sim, found_precan, found_view, found_chip)
             cfg = dut.get("/api/autopid/config")
             run.check("restored_tables", cfg == found_cfg, "" if cfg == found_cfg else f"{len(cfg.get('pids', []))} pids now")
             sim_now = bench_bus.sim_get("ecu_sim")
-            run.check("restored_simulator", sim_now == found_sim, "" if sim_now == found_sim else json.dumps(sim_now))
+            precan_now = bench_bus.sim_precan()
+            run.check("restored_simulator", sim_now == found_sim and precan_now == found_precan,
+                      "" if sim_now == found_sim and precan_now == found_precan
+                      else json.dumps([sim_now, precan_now])[:400])
             code, f1 = dut.api("/api/faults")
             run.check("no_new_fault", f1 == faults0, json.dumps(f1)[:300])
             dut.reset_check(run, st0)
