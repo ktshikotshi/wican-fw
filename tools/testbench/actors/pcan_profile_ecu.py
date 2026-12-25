@@ -10,7 +10,9 @@ ISO 15765-2 (single frame, or first frame + flow control wait + consecutive
 frames, honouring the block size and the separation time the tester asks
 for) and sends the broadcasts at their period. Everything else on the bus
 (the simulator's 7DF / 7E0..7E7 traffic) is counted as a witness and left
-alone.
+alone; when the profile itself asks on the functional id 7DF, only its own
+requests are answered there (on 7E8) and every other 7DF request is left
+to the simulator.
 
 script.json:
   {"ecus": [{"req_id": "0x79B", "resp_id": "0x7BB", "fc_from": "0x79B",
@@ -19,7 +21,7 @@ script.json:
                    "gap_ms": 50}],
    "cf_gap_ms": 1, "unknown_nrc": "11"}
 
-usage: pcan_profile_ecu.py SCRIPT.json [secs] [--pcan PCAN_USBBUS2]
+usage: pcan_profile_ecu.py SCRIPT.json [secs] [--pcan PCAN_USBBUS1]
                            [--summary FILE]
 Prints one line per request (`REQ`), reply (`RSP`, first frame `FF`,
 flow control seen `FC`) and per 1000 broadcast frames. `--summary FILE`
@@ -162,6 +164,16 @@ class ProfileEcu:
 
     def handle_request(self, ecu, req):
         key = req.hex().upper()
+        if ecu.req_id == 0x7DF and key not in ecu.responses:
+            # the functional address is everybody's (2026-11-25, the
+            # Chevrolet Volt profile asks 015B and 012F there): a request
+            # the profile does not send is another ECU's to answer (the
+            # simulator's, for the standard rows found on the device), and
+            # an ECU says nothing to a functional request it does not
+            # support. Answered with a negative response here, every
+            # standard row of the device failed beside the profile
+            self.witness["func_7df"] += 1
+            return
         self.requests[key] = self.requests.get(key, 0) + 1
         self.note("REQ %7.3f %03X %s" % (time.time() - self.t0, ecu.req_id,
                                          key))
@@ -231,14 +243,23 @@ def write_summary(path, obj):
     tmp = path + ".tmp"
     with open(tmp, "w") as f:
         json.dump(obj, f)
-    os.replace(tmp, path)
+    # on Windows the replace is refused while the bench (or the antivirus)
+    # holds the file open: that refusal killed the ECU halfway through a run
+    # (2026-11-16, WinError 5, and every request behind it read NO DATA).
+    # A summary that is one write late is no loss; a dead ECU is.
+    for _ in range(10):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            time.sleep(0.05)
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("script")
     ap.add_argument("secs", nargs="?", type=float, default=600)
-    ap.add_argument("--pcan", default="PCAN_USBBUS2")
+    ap.add_argument("--pcan", default="PCAN_USBBUS1")
     ap.add_argument("--summary", default="")
     a = ap.parse_args()
 

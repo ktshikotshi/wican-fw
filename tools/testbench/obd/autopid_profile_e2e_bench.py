@@ -28,6 +28,10 @@ Legs:
      the importer mirror: expressions as published, renames, filters) is applied; the
      settings get the profile's init as `specific_init`, its name as
      `vehicle`, and the poller enabled (submit-reboot when they changed).
+     A current car with an init of its own in the vehicle store has that
+     init set aside for the run: a car's own init is the one that is sent,
+     so the profile's would never go out (2026-11-23: the Leaf's flow
+     control words missing, every multi-frame PID cut at its first frame).
   L3 the poll: /api/autopid watched for --watch seconds after the first
      profile value. Claims: every request of the profile reached the ECU
      and was answered (no flow-control timeout), every filter parameter
@@ -39,17 +43,17 @@ Legs:
      profile's init chain: the chip's raw reply lines go to the log (the
      byte view the device really gets), the decoded values are compared.
   L5 restore: the saved tables and settings (a submit-reboot when the
-     settings had to change), the actor stopped, `0100` answered by the
-     simulator again.
+     settings had to change), the current car's own init as it was, the
+     actor stopped, `0100` answered by the simulator again.
 
-usage: autopid_profile_e2e_bench.py [--dut localhost:18081] [--pcan PCAN_USBBUS2]
+usage: autopid_profile_e2e_bench.py [--dut localhost:18081] [--pcan PCAN_USBBUS1]
           [--profiles FILE|URL] [--car "Leaf ZE1 (2018-)"] [--watch 60]
           [--seed 20261021] [--out DIR]
   Runs on the PC (python-can + PCAN); the DUT through an ssh tunnel
   (`ssh -N -L 18081:10.42.1.194:80 rpi001`) or by address. --profiles
   defaults to the published file on GitHub main; a local copy (a checkout's
   vehicle_profiles.json) tests a profile before it is pushed.
-Needs: the main firmware on the DUT on the bench AP, PCAN_USBBUS2 on the
+Needs: the main firmware on the DUT on the bench AP, PCAN_USBBUS1 on the
 DUT bus, the ECU simulator on the bus (it ACKs the actor's frames and
 answers the standard rows), the PSU above the sleep voltage. 11-bit CAN
 profiles (ATSH/ATCRA/ATFCSH with 3 hex digits; a profile that names no
@@ -61,7 +65,7 @@ on the same reply id, and that single frame lands between the real reply's
 frames (2026-10-24, the Niro EV run: 0/20 until it was silenced). Before
 such a run: `curl.exe --interface 192.168.8.2 -X POST -H "Content-Type:
 application/json" -d '{"enabled":true,"response_type":"no_response",
-"trigger":"continuous"}' http://192.168.8.1/api/ecu/errors/22/<DID>` for
+"trigger":"continuous"}' http://10.8.8.1/api/ecu/errors/22/<DID>` for
 every DID of the profile, DELETE the same paths afterwards.
 """
 import json
@@ -72,6 +76,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -328,18 +333,23 @@ def build_ecu(car, seed):
     skipped = []
     for pid in car.get("pids", []):
         ids = chain_ids(pid.get("pid_init", ""), dict(ids))
-        if ids["resp"] is None and ids["req"] is not None and ids["req"] <= 0x7FF:
+        resp = ids["resp"]
+        if resp is None and ids["req"] is not None and ids["req"] <= 0x7FF:
             # no receive filter named (the Hyundai / Kia profiles: `ATSH7E4`
-            # alone): ISO 15765-4's physical reply id, request + 8 (7EC)
-            ids["resp"] = ids["req"] + 8
-        if ids["req"] is None or ids["resp"] is None:
+            # alone): ISO 15765-4's reply id, request + 8 for a physical
+            # request (7E4 -> 7EC) and the first ECU's 7E8 for the functional
+            # one (7DF). Worked out for each row and not kept for the next:
+            # a profile that changes the header from row to row (Chevrolet
+            # Volt, 2026-11-25: 7DF, 7E4 and 7E7) has a reply id per row
+            resp = 0x7E8 if ids["req"] == 0x7DF else ids["req"] + 8
+        if ids["req"] is None or resp is None:
             skipped.append("%s: no ATSH/ATCRA in its init chain (11-bit only)" % pid["pid"])
             continue
         rep = build_reply(pid, seed)
-        rep["req_id"], rep["resp_id"] = ids["req"], ids["resp"]
+        rep["req_id"], rep["resp_id"] = ids["req"], resp
         replies.append(rep)
         e = ecus.setdefault(ids["req"], {"req_id": "0x%03X" % ids["req"],
-                                          "resp_id": "0x%03X" % ids["resp"],
+                                          "resp_id": "0x%03X" % resp,
                                           "fc_from": "0x%03X" % (ids["fc"] or ids["req"]),
                                           "responses": {}})
         e["responses"][rep["key"]] = rep["payload"]
@@ -371,6 +381,25 @@ def get_json(base, path):
         return st, json.loads(body)
     except ValueError:
         return st, None
+
+
+def current_car(base):
+    """The vehicle store's current car: its key and its own init ('' when it
+    has none, None for both when the store names no current car)."""
+    st, veh = get_json(base, "/api/autopid/vehicles")
+    key = (veh or {}).get("current") or None
+    for car in (veh or {}).get("vehicles") or []:
+        if key and car.get("key") == key:
+            return key, car.get("specific_init") or ""
+    return None, None
+
+
+def set_car_init(base, key, init):
+    """A car's own init written through the vehicle store's route; True when
+    the store reads it back so."""
+    st, body = http(base, "PUT", "/api/autopid/vehicles/"
+                    + urllib.parse.quote(key, safe=""), {"specific_init": init})
+    return st == 200 and current_car(base) == (key, init), "%s %s" % (st, body.strip()[:80])
 
 
 def submit_and_wait(base, window=150):
@@ -436,7 +465,7 @@ def main():
         return 2
     dut = opt("--dut", "localhost:18081")
     base = "http://" + dut.rstrip("/")
-    pcan = opt("--pcan", "PCAN_USBBUS2")
+    pcan = opt("--pcan", os.environ.get("WICAN_PCAN_DUT", "PCAN_USBBUS1"))
     profiles = opt("--profiles", apb.PROFILES_URL)
     car_sel = opt("--car", DEFAULT_CAR)
     watch_s = float(opt("--watch", 60))
@@ -452,6 +481,8 @@ def main():
     saved_cfg = None
     saved_settings = None
     settings_changed = False
+    car_key, car_init = None, None      # the current car's own init, set aside
+    car_init_aside = False
     summary_path = os.path.join(out, "actor_summary.json")
 
     try:
@@ -550,6 +581,16 @@ def main():
             json.dump(cfg, f, indent=1)
         st, body = http(base, "PUT", "/api/autopid/config", cfg)
         c.add("table accepted", st == 200, "%s %s" % (st, body.strip()[:100]))
+        # a car's own init is the one that is sent: with one in the store the
+        # `specific_init` staged below would never go out
+        car_key, car_init = current_car(base)
+        if car_key and car_init:
+            with open(os.path.join(out, "saved_car_init.json"), "w") as f:
+                json.dump({"key": car_key, "specific_init": car_init}, f)
+            car_init_aside = True       # before the write: the restore must run
+            ok, said = set_car_init(base, car_key, "")
+            c.add("the current car's own init set aside for the run (%r)" % car_init,
+                  ok, said)
         new_settings = dict(saved_settings)
         for k in ("degraded", "pending_reboot"):
             new_settings.pop(k, None)
@@ -571,6 +612,17 @@ def main():
         c.add("poller running", (ap or {}).get("stats", {}).get("running") is True,
               json.dumps({k: (ap or {}).get("stats", {}).get(k) for k in
                           ("running", "paused_voltage", "paused_bus", "paused_client")}))
+        # what the actor counted before the import took effect: the tables
+        # go in live, the profile's init with the restart behind them, so a
+        # multi-frame row asked in the seconds between the two gets no flow
+        # control the ECU accepts (2026-11-25, the Leaf run: the first 2101,
+        # 7 s before the next, timed out). The watch counts from here.
+        fc_before = 0
+        try:
+            with open(summary_path) as f:
+                fc_before = json.load(f).get("fc_timeout", 0)
+        except (OSError, ValueError):
+            pass
 
         # ---- L3 the poll -------------------------------------------------
         print("L3 the poll: %.0f s after the first profile value" % watch_s)
@@ -641,8 +693,9 @@ def main():
               "requests %s" % json.dumps(summ.get("requests")) +
               ("; unanswered: " + ", ".join(unanswered) if unanswered else ""))
         c.add("no flow-control timeout on the multi-frame replies",
-              summ.get("fc_timeout", 1) == 0,
-              "fc_ok %s fc_timeout %s" % (summ.get("fc_ok"), summ.get("fc_timeout")))
+              summ.get("fc_timeout", fc_before + 1) - fc_before == 0,
+              "fc_ok %s fc_timeout %s (%d of them before the import took effect, "
+              "not counted)" % (summ.get("fc_ok"), summ.get("fc_timeout"), fc_before))
         c.add("the filter frames were broadcast",
               not filters or all(v > 0 for v in summ.get("broadcast_sent", {}).values()),
               json.dumps(summ.get("broadcast_sent")))
@@ -761,6 +814,9 @@ def main():
             st, body = http(base, "PUT", "/api/settings/autopid", restore)
             c.add("settings restored", st == 200, "%s %s" % (st, body.strip()[:80]))
             c.add("the DUT rebooted and is back (restore)", submit_and_wait(base))
+        if car_init_aside:
+            ok, said = set_car_init(base, car_key, car_init)
+            c.add("the current car's own init back as it was (%r)" % car_init, ok, said)
         if saved_cfg is not None:
             st, body = http(base, "POST", "/api/autopid/test", {"cmd": "0100"},
                             timeout=40)

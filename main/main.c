@@ -32,6 +32,7 @@
 #include "usb_host_manager.h"
 #include "usb_acm_cli.h"
 #include "espnetlink_link.h"
+#include "car_gps.h"
 #include "j2534_server.h"
 #include "iperf_manager.h"
 #include "can_selftest.h"
@@ -76,19 +77,29 @@
 #include "partition_migrate.h"
 #include "restart_tracker.h"
 #include "rtc_manager.h"
+#include "security_log.h"
 #include "settings_manager.h"
 #include "socket_manager.h"
 #include "websocket_manager.h"
 #include "wifi_manager.h"
 
 #include "button_manager.h"
+#if CONFIG_WICAN_MQTT_BENCH_SURFACE
 #include "main_bench.h"
+#endif
 #include "main_boot.h"
 #include "main_cli.h"
+#include "main_factory.h"
 #include "main_glue.h"
 #include "main_heap.h"
 #include "main_park.h"
+#include "main_fw_keys.h"
 #include "main_safemode.h"
+#include "main_seclog.h"
+#if CONFIG_WICAN_SETUP_REQUIRED
+#include "first_setup.h"
+#include "main_setup.h"
+#endif
 #include "bridge_endpoints.h"
 #include "mqtt_can.h"
 #include "translator_gvret.h"
@@ -193,6 +204,10 @@ void app_main(void)
               external_storage_register_settings);
     main_boot_init("filesystem_register_settings",
               filesystem_register_settings);
+    /* the security log (item F1 of the EU cybersecurity list): its queue
+       from here on, so that whoever reports below is heard; the files are
+       read and written from security_log_start() */
+    main_boot_init("security_log_init", security_log_init);
 
     /* §9.2 exception: settings_manager can't register with log_manager
        (cycle), the composition root does it */
@@ -232,6 +247,9 @@ void app_main(void)
     main_boot_init("can_isotp_esp_init", can_isotp_esp_init);
     main_boot_init("uds_manager_init", uds_manager_init);
     main_boot_init("script_engine_init", script_engine_init);
+    /* its ECU flash lock, read from NVS just above, reaches the CAN
+       transmit path, the web server and the sleep entry from here on */
+    main_glue_wire_flash_lock();
     main_boot_init("led_manager_init", led_manager_init);
     main_boot_init("rtc_manager_init", rtc_manager_init);
     main_boot_init("imu_manager_init", imu_manager_init);
@@ -251,6 +269,7 @@ void app_main(void)
     main_boot_init("usb_host_manager_init", usb_host_manager_init);
     main_boot_init("usb_acm_cli_init", usb_acm_cli_init);
     main_boot_init("espnetlink_link_init", espnetlink_link_init);
+    main_boot_init("car_gps_init", car_gps_init); /* the car's GPS_* values */
     main_boot_init("j2534_server_init", j2534_server_init);
     /* BLE stream-channel consumers: settings/log descriptors only here;
        their channels register in _start(), before ble_manager_start() */
@@ -278,6 +297,15 @@ void app_main(void)
        inbound admin surface (API/UI/WS); own-AP + USB stay open */
     (void)http_server_manager_set_request_gate(
         wifi_manager_http_request_allowed);
+#if CONFIG_WICAN_SETUP_REQUIRED
+    /* the first-use rules (items A2 and A5 of the EU cybersecurity list):
+       the admin password is mandatory, and until the first one is set the
+       page asks for it and nothing else answers. BEFORE the settings'
+       apply pass below. Off in a plain build (main/Kconfig.projbuild). */
+    http_server_manager_set_password_mandatory(true);
+    ESP_LOGI(TAG, "first-use rules on: the admin password is mandatory");
+    main_boot_init("first_setup_init", first_setup_init);
+#endif
     main_boot_init("wifi_manager_register_http", wifi_manager_register_http);
     main_boot_init("battery_monitor_register_http",
               battery_monitor_register_http);
@@ -312,6 +340,7 @@ void app_main(void)
     main_boot_init("script_engine_register_http", script_engine_register_http);
     main_boot_init("config_backup_register_http", config_backup_register_http);
     main_boot_init("fw_update_register_http", fw_update_register_http);
+    main_boot_init("security_log_register_http", security_log_register_http);
     /* CLI commands: each component registers its own INSIDE its settings
        apply, gated by its `cli` setting (meatpi 2026-07-05, ownership
        lives in the component, not here); main_cli adds only the
@@ -334,17 +363,61 @@ void app_main(void)
     /* glue: the product's image names (ota_manager refuses the rest), the
        uplink word for the cellular policy and the HA push's update keys */
     main_glue_wire_fw_update();
+    /* whose firmware an update may be: the trusted signing keys and the
+       owner's developer mode (item D1; no key in this build, no check) */
+    main_fw_keys_wire();
     /* glue: BLE console lines run through cmdline_manager */
     main_glue_wire_ble_cli();
+    main_glue_wire_pairing();
     /* glue: the web route's factory reset is the device's full wipe */
     main_glue_wire_factory_reset();
+    main_glue_wire_restart_hold();
+    /* glue: the web server's logins, refusals and password changes go to
+       the security log, and so does what the data logger hands out or
+       removes and a format of the SD card */
+    main_seclog_wire();
 
     /* ---- the ONE settings apply pass, then start everything --------------- */
     main_boot_init("settings_manager_start", settings_manager_start);
     main_boot_init("log_manager_start", log_manager_start);
+    /* the security log's files, in every mode (the factory default mode
+       below sets the passwords, which is what the log is for), and what
+       this start is: after a factory reset, after a rollback, in developer
+       mode */
+    main_boot_init("security_log_start", security_log_start);
+    /* the start behind a full factory reset removes the SD card's logs and
+       backup copies here: before anything that writes to the card is
+       started, and before the factory default mode below, which starts
+       nothing (item F2 of the EU cybersecurity list, main_factory.h).
+       Every other start reads one NVS key */
+    (void)main_factory_boot();
+    main_seclog_note_start();
+
+#if CONFIG_WICAN_SETUP_REQUIRED
+    /* a device that is not set up (its access point still has the factory
+       password, the same on every device) starts no radio and no service:
+       the factory default mode INSTEAD of the start pass below (item A1 of
+       the EU cybersecurity list, main_setup.h). It ends with a restart */
+    if (main_setup_needed())
+    {
+        main_setup_run(); /* never returns */
+    }
+#endif
+
+    /* the internal-RAM guard: its 10 s timer latches `internal_ram_low`
+       with the heap's numbers. Never started until 2026-11-14 (the status
+       manager is passive otherwise, so nobody missed the call): a unit at
+       5 KB of internal RAM reported a logger fault and nothing else */
+    main_boot_start("dev_status_manager", dev_status_manager_start);
 
     bool fs_ok = main_boot_start("filesystem", filesystem_start);
     bool sd_ok = main_boot_start("external_storage", external_storage_start);
+    /* the shared I2C bus before the three chips on it (2026-12-14): a chip
+       the last reset cut off in a transfer is freed, a line held low is
+       named once and latched as `i2c_bus_stuck`. The chips' starts below
+       then fail degraded, each within its time limit: until this day the
+       IMU's had none and a line held low stopped the boot there */
+    main_boot_start("i2c_bus", i2c_bus_start);
     /* LED first among the peripherals: boot state is visible early */
     bool led_ok = main_boot_start("led_manager", led_manager_start);
     bool rtc_ok = main_boot_start("rtc_manager", rtc_manager_start);
@@ -366,8 +439,22 @@ void app_main(void)
     /* passive too: a run starts from the page, the route or `can_selftest run` */
     main_boot_start("can_selftest", can_selftest_start);
     /* glue: imu/battery events -> <prefix>/events via the async path */
-    /* glue: the MQTT bench surface (bench/cmd burst + bench/echo) */
+#if CONFIG_WICAN_MQTT_BENCH_SURFACE
+    /* glue: the MQTT bench surface (bench/cmd burst + bench/echo). A bench
+       build only since 2026-12-03 (.\build.ps1 -Bench): whoever may publish
+       on the broker can make the unit publish a burst, fetch an address and
+       store the answer as a file, so no released image carries it. */
+    ESP_LOGI(TAG, "MQTT bench surface on: a bench build, not a release image");
     main_boot_start("main_bench", main_bench_start);
+#endif
+    /* a new image is confirmed to the bootloader HERE, before the OBD chip
+       hears a word from it (Ali, 2026-11-21, issue #1075): from the chip's
+       bring-up on, no power cut brings the previous firmware back (one from
+       6.0.0-beta.5 or older writes its older chip firmware over the chip's
+       and pulses the chip's reset line). An image that crashes before this
+       line still falls back in the bootloader. No flash access when the
+       image is confirmed already (fw_update.h). */
+    main_boot_init("fw_update_confirm_start", fw_update_confirm_start);
     /* async since 2026-07-26 (was ~2 s of the 4.1 s boot): returns once
        the bring-up task is launched; consumers gate inside obd_chip, so
        obd=1 in the boot line = launch ok, chip outcome = the component's
@@ -400,6 +487,8 @@ void app_main(void)
     main_boot_start("data_logger", data_logger_start);
     /* glue: autopid samples -> the logger's params stream */
     main_glue_wire_autopid_logger();
+    /* glue: the battery voltage into the same stream (device.batt_voltage) */
+    main_glue_wire_battery_logger();
     /* the backup key (NVS) and the copies worker; AFTER the filesystem, the
        card and every component whose files it mirrors (its first sweep
        runs 20 s later) */
@@ -412,6 +501,7 @@ void app_main(void)
        over USB, then its WiFi AP (USB = power only) or USB-Ethernet;
        AFTER wifi_manager + usb_host_manager (it reads both) */
     main_boot_start("espnetlink_link", espnetlink_link_start);
+    main_boot_start("car_gps", car_gps_start);
     /* glue: dongle GPS fixes (console poll OR the HTTP poll over the
        AP/USB) -> autopid parameters (gps_*), so they flow to HA / logger /
        dashboard / rules like any polled value; and the HTTP cache backs
@@ -453,6 +543,9 @@ void app_main(void)
     /* the manifest updater's task: after ota_manager (its pipe) and the
        network owners (it waits for the network bit itself) */
     bool fwu_ok = main_boot_start("fw_update", fw_update_start);
+    /* glue: the names in the certificate the HTTPS server makes for this
+       unit at its first start */
+    main_glue_wire_https();
     bool http_ok = main_boot_start("http_server_manager",
                                    http_server_manager_start);
 

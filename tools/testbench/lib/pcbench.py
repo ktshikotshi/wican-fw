@@ -12,10 +12,20 @@ module holds the parts every one of them repeats:
           a restart that waits for the next boot, and `sweep()`: what the
           device only says in passing (E lines of the bench's own log tags,
           the stack headroom of named tasks, the internal heap's floor),
-          read before every restart because a restart resets two of them
+          read before every restart because a restart resets two of them.
+          `power_on()` and `cold_start()` (2026-12-10): the supply off and
+          on, for a bench that puts another vehicle on the plug. The unit
+          looks for the car after a power-on only (GitHub issue #1126), so a
+          restart no longer makes it meet the vehicle the bench just set up
   Actor   one run of an actor script: started, asked to stop through its
           `--stop-file` (never killed while it transmits: the PEAK driver
           wedges), its log read back
+  restore_bus_and_store()
+          (2026-11-19) the restore of a bench that made the bench bus
+          another vehicle's: ECU sim v2 as found first, the chip's protocol
+          store, the unit's settings and one restart, then the vehicle store
+          judged car by car with each car's protocol (Dut.off_the_bus,
+          Dut.store_view, Dut.chip_store, Dut.chip_store_write)
 
 Benches written before this module (can_autobaud_bench.py, wwh_obd_bench.py)
 carry their own copies of these helpers.
@@ -29,6 +39,10 @@ import time
 import urllib.error
 import urllib.request
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import bench_login  # noqa: E402,F401  (a unit that asks for its admin password)
+import stored_settings  # noqa: E402
+
 STACK_FAIL_B = 512              # the stack audit's floors
 INT_MIN_FREE_B = 20 * 1024
 
@@ -36,16 +50,26 @@ INT_MIN_FREE_B = 20 * 1024
 # park (three runs in a row that crash within ten minutes of their start, and
 # the firmware sleeps instead of starting a fourth time). A bench over HTTP
 # cannot see it; the supply current and the console can.
-GONE_HINT = (" [no answer: if the supply reads about 47 mA (`python "
-             "tools/testbench/lib/owon_psu.py`) and the LED breathes red, the "
+GONE_HINT = (" [no answer: if the supply reads the sleep-level current (`python "
+             "tools/testbench/lib/bench_psu.py`) and the LED breathes red, the "
              "DUT PARKED itself after three crashes in a row: the console log "
-             "has `WICAN PARK`, a PSU power cycle brings it back, and `GET "
+             "has `WICAN PARK`, a power cycle (`bench_psu.py cycle`) brings it back, and `GET "
              "/api/restart/report` then says what crashed. TESTING.md, \"When "
              "the DUT disappears in the middle of a test\"]")
 
 
 class Bench(Exception):
     """The rig did not do what a step needs: the run cannot go on."""
+
+
+def uptime_s(text):
+    """Seconds of an uptime as /api/status gives it: `HH:MM:SS`, and
+    `Nd HH:MM:SS` from the first day on."""
+    m = re.fullmatch(r"(?:(\d+)d )?(\d+):(\d\d):(\d\d)", (text or "").strip())
+    if not m:
+        raise Bench(f"an uptime the bench does not know: {text!r}")
+    d, h, mi, s = (int(x or 0) for x in m.groups())
+    return ((d * 24 + h) * 60 + mi) * 60 + s
 
 
 def unplanned_boots(history, since_boot):
@@ -57,6 +81,34 @@ def unplanned_boots(history, since_boot):
            if not r.get("planned") and isinstance(r.get("seq"), int)
            and r["seq"] > since_boot]
     return ("; " + "; ".join(sorted(out))) if out else ""
+
+
+def boots_settled(st0, st1, cuts, restarts):
+    """The closing count of a run with power cuts in it: (ok, boots, text).
+    The unit counts its boots from 1 and its unexpected resets from 0 behind
+    a power-on, so the run is judged one supply at a time: `st0` (the status
+    at the start) to the status before the first cut, the status behind each
+    cut to the one before the next, the last one to `st1`. `cuts` = one
+    {"before": status, "after": status, "restarts": the bench's restarts so
+    far} per cut, in order; `restarts` = the bench's restarts in all. Without
+    a cut this is the old check: boot_count grew by `restarts` and
+    unexpected_resets did not move."""
+    segs, a, r0 = [], st0, 0
+    for c in cuts:
+        segs.append((a, c["before"], c["restarts"] - r0))
+        a, r0 = c["after"], c["restarts"]
+    segs.append((a, st1, restarts - r0))
+    boots = sum(b.get("boot_count") - a.get("boot_count") for a, b, _n in segs)
+    ok = all(b.get("unexpected_resets") == a.get("unexpected_resets")
+             and b.get("boot_count") - a.get("boot_count") == n for a, b, n in segs) \
+        and all(c["after"].get("boot_count") == 1 for c in cuts)
+    text = (f"unexpected_resets {st0.get('unexpected_resets')} -> "
+            f"{st1.get('unexpected_resets')}, boot_count +{boots} for "
+            f"{restarts} restarts")
+    if cuts:
+        text += (f", and {len(cuts)} power-on(s) (the unit counts from 1 behind each, "
+                 f"so the counts are settled at every cut)")
+    return ok, boots, text
 
 
 def reset_text(rec):
@@ -72,6 +124,45 @@ def reset_text(rec):
         return text
     except Exception:  # noqa: BLE001  (a report must not die on its footnote)
         return f"boot {rec.get('seq')}: reset reason '{rec.get('reason')}'"
+
+
+def restore_bus_and_store(dut, run, found, found_sim, found_precan, found_view, found_chip, settle_s=25):
+    """The restore of a bench that made the bench bus another vehicle's
+    (bench_bus.sim_ack_only): ECU sim v2 as found FIRST, with nothing of the
+    unit on the bus while the bit rate changes; then the chip's protocol
+    store as found (one ATSP through the wire probe, when a detection of the
+    bench's vehicle saved another); then the unit's settings `found` and ONE
+    restart, and `settle_s` seconds for that boot's first contact. Judged:
+    `restored_settings`, `restored_vehicle_store` (each car with its
+    protocol, Dut.store_view(); `found_view` from before the run) and
+    `restored_chip_store` (`found_chip`, Dut.chip_store() from before).
+
+    Why this order (2026-11-19): restarted first with Automate on, beside a
+    simulator that still only acknowledged on CAN and played the car on its
+    K-line and J1850 pins, the unit's first contact ran the chip's protocol
+    search, met the simulator's J1850 VPW ECU and stored protocol 2 for the
+    bench car; a restore that compared the store by its keys passed that."""
+    import bench_bus
+    if bench_bus.sim_get("ecu_sim") != found_sim:
+        dut.off_the_bus()
+    bench_bus.sim_as_found(found_sim, found_precan)
+    chip_moved = found_chip is not None and dut.chip_store() != found_chip
+    chip_written = chip_moved and dut.chip_store_write(found_chip)
+    now = {n: dut.settings(n) for n in found}
+    if now != found or chip_moved:
+        dut.restart(found)
+        time.sleep(settle_s)
+    now = {n: dut.settings(n) for n in found}
+    run.check("restored_settings", now == found, "" if now == found else json.dumps(now)[:300])
+    sv = dut.store_view()
+    run.check("restored_vehicle_store", sv is not None and sv == found_view,
+              json.dumps(sv)[:300] if sv != found_view
+              else f"{len(sv['cars'])} cars, each on the protocol it had")
+    chip_now = dut.chip_store()
+    run.check("restored_chip_store", chip_now == found_chip,
+              f"{found_chip} as found, {chip_now} now"
+              + ("; put back with one ATSP through the wire probe" if chip_written else "")
+              + ("; the wire probe's ATSP was not answered OK" if chip_moved and not chip_written else ""))
 
 
 class Run:
@@ -122,6 +213,8 @@ class Dut:
         self.unexpected = None            # unexpected_resets at the last look
         self.old_resets = set()           # unplanned boots older than the run
         self.reset_notes = []             # the tracker's word on this run's
+        self.cuts = []                    # power_on(): the status on both sides
+        self.psu = None                   # the bench supply, opened at the first cut
 
     # ---- plain HTTP -----------------------------------------------------------
 
@@ -161,9 +254,17 @@ class Dut:
     # ---- settings and restarts --------------------------------------------------
 
     def settings(self, name):
+        """The component's settings as the unit holds them. The answer hides
+        a few keys besides the passwords since 2026-12-03 (the Bluetooth
+        passkey, the SIM PIN, the webhook addresses: lib/stored_settings.py);
+        they are filled in from the settings export, so a document kept as
+        "found" still puts the unit back. For the answer as served, GET the
+        route itself."""
         doc = self.get(f"/api/settings/{name}")
-        return {k: v for k, v in doc.items()
-                if k not in ("degraded", "pending_reboot")}
+        doc = {k: v for k, v in doc.items()
+               if k not in ("degraded", "pending_reboot")}
+        return stored_settings.as_stored(
+            doc, name, lambda: self.get("/api/settings/backup"))
 
     def stage(self, name, vals):
         """GET, modify, PUT. True when something changed."""
@@ -172,7 +273,10 @@ class Dut:
         new.update(vals)
         if new == cur:
             return False
-        code, r = self.api(f"/api/settings/{name}", "PUT", new)
+        # a hidden key that is to be empty goes out by leaving it out (a
+        # blank would keep what the unit holds)
+        code, r = self.api(f"/api/settings/{name}", "PUT",
+                           stored_settings.for_put(new, name))
         if code != 200:
             raise Bench(f"PUT {name}: HTTP {code} {r}")
         return True
@@ -188,13 +292,15 @@ class Dut:
         the DUT answered again."""
         self.sweep()            # this boot's task list and heap floor end here
         changed = [n for n, v in (changes or {}).items() if self.stage(n, v)]
+        return self._reboot("/api/settings/submit" if changed else "/api/restart")
+
+    def _reboot(self, route):
         b0 = self.boot_count()
         if b0 is None:
             raise Bench("no boot_count before a restart")
         t0 = time.time()
         # the reply can lose to the restart
-        self.api("/api/settings/submit" if changed else "/api/restart",
-                 "POST", {})
+        self.api(route, "POST", {})
         time.sleep(3)
         while time.time() - t0 < 150:
             b = self.boot_count()
@@ -204,6 +310,138 @@ class Dut:
             time.sleep(0.5)
         raise Bench("the DUT did not come back within 150 s of a restart"
                     + GONE_HINT)
+
+    def power_on(self, why, hold_s=4.0):
+        """A real power-on: the bench supply off for `hold_s` seconds and on
+        again (lib/bench_psu.py: the pin is read, so the cut is one). `why`
+        names the cut in the closing check. Returns the time the unit
+        answered again.
+
+        For a bench that puts another vehicle on the plug, or lets the car on
+        it answer on another protocol (2026-12-10, GitHub issue #1126): the
+        unit looks for the car after a power-on only, and takes the car it
+        identified as the car on the plug for as long as it keeps its supply,
+        over restarts and over its own sleep. In the field another vehicle
+        means the unit was pulled out of one plug and pushed into the next,
+        which is this cut. Until that day a restart did it, and a bench that
+        still restarts where it means "meet this vehicle" waits for a look
+        that does not come.
+
+        What a cut changes for the bench: settings that are staged and not
+        submitted are not applied by it (restart() first, or cold_start());
+        the log ring is empty behind it (sweep() runs before it, and
+        ring_lines() starts again); the unit counts its boots from 1 and its
+        unexpected resets from 0, which reset_check() settles at every cut;
+        the clock is unset until the network gave the time again."""
+        self.sweep()
+        before = self.get("/api/status")
+        self.note_resets(before)
+        if self.psu is None:
+            import bench_psu
+            self.psu = bench_psu.open_psu(verbose=False)
+        self.psu.hold_off(hold_s)
+        st = None
+        end = time.time() + 150
+        while time.time() < end:
+            code, st = self.api("/api/status", timeout=4)
+            if code == 200 and isinstance(st, dict) and isinstance(st.get("boot_count"), int):
+                break
+            time.sleep(1)
+        else:
+            raise Bench(f"the DUT did not come back within 150 s of the power-on for {why}"
+                        + GONE_HINT)
+        t_up = time.time()
+        self.cuts.append({"why": why, "before": before, "after": st, "restarts": self.restarts})
+        # the tracker's history starts again behind a cut: its boot numbers
+        # too, so what was kept of older boots names other boots now
+        self.old_resets = set()
+        self.unexpected = None
+        self.note_resets(st)
+        if st.get("boot_count") != 1 or st.get("unexpected_resets") != 0:
+            code, h = self.api("/api/restart/history", timeout=15)
+            self.reset_notes.append(
+                f"behind the power-on for {why}: boot_count {st.get('boot_count')}, "
+                f"unexpected_resets {st.get('unexpected_resets')}" + unplanned_boots(h, 1))
+        return t_up
+
+    def cold_start(self, changes=None, why="another vehicle on the plug"):
+        """Stage `changes`, submit them when something changed (one restart,
+        because a power-on does not submit), then power_on(): the unit boots
+        with these settings and looks for the car. Returns the time the unit
+        answered again behind the cut."""
+        self.sweep()
+        changed = [n for n, v in (changes or {}).items() if self.stage(n, v)]
+        if changed:
+            self._reboot("/api/settings/submit")
+            time.sleep(4)       # that boot's own writes are not cut short
+        return self.power_on(why)
+
+    # ---- the vehicle bus and what the unit holds about its cars ---------------------
+
+    #: nothing of the unit on the vehicle bus
+    OFF_THE_BUS = {"can_manager": {"enabled": False}, "j1939": {"enabled": False},
+                   "autopid": {"enabled": False}}
+
+    def off_the_bus(self):
+        """Take the unit off the vehicle bus (Automate, its own CAN node and
+        the J1939 listener off, one restart) when it polls or drives the bus.
+        For the moment a bench turns the bench bus into another vehicle's
+        bus at another bit rate: a unit left polling its car as found goes on
+        transmitting meanwhile, and the adapter that plays the other vehicle
+        can go bus-off in it before the unit ever restarts (2026-11-19, the
+        EU truck bench: 3 of 3 runs with the unit as found, 0 of 2 with it
+        off the bus first). Returns True when the unit was restarted."""
+        if not (self.settings("autopid").get("enabled") or self.settings("can_manager").get("enabled")):
+            return False
+        self.restart(self.OFF_THE_BUS)
+        return True
+
+    def store_view(self):
+        """The vehicle store as a bench compares it before and after: who is
+        current, and every car with its name, its protocol and the protocol
+        the unit believes the chip holds for it. The protocol belongs in it:
+        a car's key and name stay when first contact re-learns its protocol
+        from another bus (2026-11-19: two stages left the bench car on
+        protocol 2 and compared keys only)."""
+        code, v = self.api("/api/autopid/vehicles")
+        if code != 200 or not isinstance(v, dict):
+            return None
+        return {"current": v.get("current"),
+                "cars": sorted([e.get("key"), e.get("name"), e.get("protocol"), e.get("chip_protocol")]
+                               for e in v.get("vehicles", []))}
+
+    def chip_store(self):
+        """The protocol the OBD chip itself has stored, as its driver read it
+        back at the bring-up (None when the unit does not say)."""
+        code, oc = self.api("/api/obd_chip")
+        return (oc.get("eeprom_guard") or {}).get("stored_protocol") \
+            if code == 200 and isinstance(oc, dict) else None
+
+    def chip_store_write(self, proto):
+        """Put `proto` into the chip's protocol store: ONE real `ATSP<proto>`
+        through the wire probe (POST /api/obd_chip/probe), the way the store
+        was put back by hand on 2026-11-16. The caller restarts the unit
+        afterwards: the bring-up reads the store back (chip_store()) and
+        sends ATE0 again, which the probe's raw word leaves off. For a bench
+        whose own detection made the unit save another protocol: a truck's
+        detection stores its protocol in the chip, and nothing of the unit
+        puts the car's back, because the car's record still says the chip
+        holds it (a firmware matter, told to Ali 2026-11-19). True when the
+        chip answered OK."""
+        code, r = self.api("/api/obd_chip/probe", "POST",
+                           {"kind": "probe", "baud": 2000000, "seconds": 0, "cmd": f"ATSP{proto}"})
+        if code != 202:
+            return False
+        pr = {}
+        t0 = time.time()
+        while time.time() - t0 < 30:
+            time.sleep(0.5)
+            code, pr = self.api("/api/obd_chip/probe")
+            if code == 200 and isinstance(pr, dict) and pr.get("done") and not pr.get("running"):
+                break
+        said = " ".join(str(x.get("text") or "") for x in (pr or {}).get("lines", [])
+                        if x.get("cmd") == f"ATSP{proto}")
+        return "OK" in said.upper()
 
     # ---- what the device only says in passing ------------------------------------
 
@@ -274,16 +512,10 @@ class Dut:
         tracker recorded."""
         st1 = self.get("/api/status")
         self.note_resets(st1)
-        boots = st1.get("boot_count") - st0.get("boot_count")
-        detail = (f"unexpected_resets {st0.get('unexpected_resets')} -> "
-                  f"{st1.get('unexpected_resets')}, boot_count +{boots} for "
-                  f"{self.restarts} restarts")
+        ok, _boots, detail = boots_settled(st0, st1, self.cuts, self.restarts)
         if self.reset_notes:
             detail += "; " + "; ".join(self.reset_notes)
-        return run.check("no_unexpected_reset",
-                         st1.get("unexpected_resets")
-                         == st0.get("unexpected_resets")
-                         and boots == self.restarts, detail)
+        return run.check("no_unexpected_reset", ok, detail)
 
     def passing_checks(self, run):
         """The closing checks on what sweep() collected."""

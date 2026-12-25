@@ -73,7 +73,7 @@ Legs (--only to pick; g9 and g11 run only when named):
       [--mode usb_rndis|wifi_modem] [--vpn A|B|none] [--dut-ip 10.42.1.194]
       [--dut localhost:18081] [--pi rpi001] [--server betty]
       [--console auto|COMx|none] [--psu auto|COMx|none] [--only g1,g2,...]
-      [--logdir DIR]
+      [--keep-open] [--logdir DIR]
 
 Prints `ESPNL GARAGE PASS`, or `ESPNL GARAGE PARTIAL PASS (legs: ...)`
 with --only or when a leg was skipped for a rig reason (no console, no
@@ -129,6 +129,8 @@ RX_SERVER = r'''
 import http.server, json, time, sys
 LOG = "/tmp/garage_rx.jsonl"
 class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"   # 1.0 closes after every reply: nothing to keep open
+    timeout = 75                    # ... and an idle one after this, as nginx
     def do_POST(self):
         n = int(self.headers.get("Content-Length", "0") or 0)
         body = self.rfile.read(n) if n else b""
@@ -392,6 +394,9 @@ def main():
     ap.add_argument("--console", default="auto")
     ap.add_argument("--psu", default="auto")
     ap.add_argument("--only", default="")
+    ap.add_argument("--keep-open", action="store_true",
+                    help="the rows keep their connection open between two "
+                    "sends (2026-12-16, testing/keepopen.md)")
     ap.add_argument("--logdir", default="")
     a = ap.parse_args()
 
@@ -462,13 +467,10 @@ def main():
     psu_setpoint = None
     if any(l in legs for l in ("g1", "g7", "g8")) and a.psu != "none":
         try:
-            import bench_ports  # noqa: E402
-            from owon_psu import OwonPsu  # noqa: E402
-            pport = bench_ports.resolve(a.psu, "psu", "")
-            if pport:
-                psu = OwonPsu(pport)
-                psu_setpoint = psu.voltage_setpoint()
-        except Exception as e:  # noqa: BLE001
+            from bench_psu import open_psu  # noqa: E402  (ECU sim v2's OBD pin 16)
+            psu = open_psu(a.psu)
+            psu_setpoint = psu.voltage_setpoint()
+        except (Exception, SystemExit) as e:  # noqa: BLE001
             print("psu: unavailable:", e)
     print("psu: " + (f"on, setpoint {psu_setpoint:.2f} V" if psu
                      else "off (g1 uses a planned restart; g7/g8 skip)"),
@@ -544,6 +546,25 @@ def main():
         return wait_until("the DUT through the tunnel from betty",
                           obs.away_up, budget, poll=6)
 
+    def rows_kept(leg, where, names):
+        """The rows send on a connection that stays open (--keep-open): three
+        sends in a row on one, within a minute and a half."""
+        def look():
+            return {x["name"]: x for x in obs.get("/api/destinations", where).get("destinations", [])
+                    if x.get("name") in names}
+
+        def reused(d):
+            return {n: (x.get("connection") or {}).get("reused", 0) for n, x in d.items()}
+        first, t0 = reused(look()), time.time()
+        now = look()
+        while time.time() - t0 < 90 and not all(reused(now).get(n, 0) >= first.get(n, 0) + 3 for n in names):
+            time.sleep(5)
+            now = look()
+        run.check(f"{leg}_rows_keep_their_connection",
+                  all(reused(now).get(n, 0) >= first.get(n, 0) + 3 for n in names),
+                  "; ".join(f"{n}: ok {x.get('success')} fail {x.get('fail')} backoff {x.get('backoff_s')} "
+                            f"{json.dumps(x.get('connection'))}" for n, x in now.items()))
+
     def home_reach(budget):
         return wait_until("the DUT over the bench AP", obs.home_up, budget)
 
@@ -615,6 +636,10 @@ def main():
             rows.append({"name": "garage_tun", "type": "http", "enabled": True,
                          "url": f"http://{TUN_SRV}:{RX_PORT}/tun", "period_s": 5,
                          "auth": "none", "retain": False, "full_first": True})
+        if a.keep_open:
+            for r in rows:
+                if r["name"].startswith("garage_"):
+                    r["keep_open"] = True
         changes["data_destinations"] = {"enabled": True, "destinations": rows}
 
         if a.vpn != "none":
@@ -683,13 +708,21 @@ def main():
             dt = wait_until("dongle paired per mode", paired_per_mode, 150)
             run.check(f"g1_dongle_paired_{a.mode}", dt >= 0, f"{dt:.0f} s")
             run.metric("g1_boot_to_dongle_s", round(time.time() - t_on, 1))
-            dt = wait_until("GPS valid", lambda: (obs.get("/api/espnetlink", "home")
-                            .get("gps") or {}).get("valid") is True, 300)
-            run.check("g1_gps_valid_within_300s", dt >= 0,
-                      f"{dt:.0f} s" + (" (the wire is live in the USB modes: the "
-                                       "known GNSS desense)" if a.mode != "wifi_modem"
-                                       else ""))
-            run.metric("g1_gps_fix_s", round(dt, 1) if dt >= 0 else -1)
+            if a.mode == "wifi_modem":
+                # at home the station is on the home network and the dongle is
+                # released: its fix is read over its AP only, so nothing can be
+                # valid here (g4 holds exactly that: the polls stop). The fix
+                # is judged away, in g6. Until 2026-11-16 this check waited
+                # 300 s for it and failed every wifi_modem run.
+                print("  g1: no GPS check at home in wifi_modem (the dongle's fix "
+                      "is read over its AP; judged away in g6)", flush=True)
+            else:
+                dt = wait_until("GPS valid", lambda: (obs.get("/api/espnetlink", "home")
+                                .get("gps") or {}).get("valid") is True, 300)
+                run.check("g1_gps_valid_within_300s", dt >= 0,
+                          f"{dt:.0f} s (the wire is live in the USB modes: the "
+                          "known GNSS desense)")
+                run.metric("g1_gps_fix_s", round(dt, 1) if dt >= 0 else -1)
             if a.vpn == "A":
                 dt = wait_until("VPN paused at home", lambda: obs.get(
                     "/api/vpn", "home").get("state") == "paused", 60)
@@ -765,7 +798,12 @@ def main():
                 dt = pub_moves_off_home(n0, 180)
                 run.check("g2_pub_posts_move_off_home", dt >= 0, f"{dt:.0f} s")
             if have_console and a.mode == "wifi_modem":
-                want = r"uplink: wifi -> espnetlink \(AP\)"
+                # the switch is logged in two steps: `uplink: wifi -> none`
+                # when home is lost, `uplink: none -> espnetlink (AP)` about
+                # 10 s later, once the station sits on the dongle's AP (the
+                # one-line form this check waited for until 2026-11-16 was
+                # never logged: its FAIL of 2026-10-18 and 2026-11-16)
+                want = r"uplink: (wifi|none) -> espnetlink \(AP\)"
                 # the lines of the switch were consumed by the block above
                 # (2026-10-18: the 10 s wait for a NEWER one failed on a
                 # clean leg): look there first
@@ -813,6 +851,8 @@ def main():
                       and tun.get("last_status") == 200,
                       f"success={tun.get('success')} fail={tun.get('fail')} "
                       f"last={tun.get('last_status')} backoff={tun.get('backoff_s')}")
+            if a.keep_open:
+                rows_kept("g3", "away", ("garage_pub", "garage_tun"))
 
         # ---- g6: dongle reboot while away ----------------------------------------------
         if "g6" in legs and a.vpn != "none":
@@ -967,7 +1007,11 @@ def main():
             time.sleep(5)
             psu.set_voltage(14.0)
             t1 = time.time()
-            awake = psu.wait_current(lambda i: i > sleep_a + 0.060, timeout_s=90)
+            # halfway back to the awake reading (ECU sim v2 reads the DUT
+            # alone: about 49 mA awake and 4.6 mA asleep without the dongle,
+            # so a fixed 60 mA step would never be met there)
+            wake_gate = sleep_a + max(0.020, 0.5 * (awake_a - sleep_a))
+            awake = psu.wait_current(lambda i: i > wake_gate, timeout_s=90)
             run.check(f"{name}_awake_on_the_wake_voltage", awake is not None,
                       f"{(awake or 0) * 1000:.0f} mA")
             dut.restarts += 1
@@ -1050,6 +1094,8 @@ def main():
         home_reach(60)
         dut.reset_check(run, st0)
         dut.passing_checks(run)
+        if a.keep_open:
+            rows_kept("end", "home", ("garage_pub",))
         obs.new_lines("home")
         run.check("away_own_E_lines_only_whitelisted", not obs.e_lines,
                   " | ".join(obs.e_lines)[:300])

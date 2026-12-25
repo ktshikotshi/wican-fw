@@ -25,10 +25,14 @@ candidates before flashing.
   python stack_audit_test.py [dut_ip]        (→ STACK AUDIT PASS)
 """
 import json
+import os
 import sys
 import time
 import urllib.request
 import urllib.error
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib"))
+import bench_login  # noqa: E402,F401  (a unit that asks for its admin password)
 
 DUT = sys.argv[1] if len(sys.argv) > 1 else "10.42.0.62"
 BASE = "http://" + DUT
@@ -197,7 +201,10 @@ def main():
     # PSRAM static that parks while Bluetooth is off); it exists once
     # Bluetooth has been on since boot, so the check is conditional (the
     # blesec stage asserts it with a bond written through the worker)
-    for name in ("vpn_state", "ml_wg_mgr", "nimble_host"):
+    # 2026-12-05: the HTTPS server's task as well (it exists while the
+    # setting `https` is on, the default; what it uses under load is the
+    # https stage's leg M2)
+    for name in ("vpn_state", "ml_wg_mgr", "nimble_host", "httpd_tls"):
         row = next((x for x in tasks if x.get("name") == name), None)
         if row is not None:
             check(f"{name} stack in PSRAM", row.get("stack_ext") is True,

@@ -60,6 +60,6 @@ direct_dependencies:
 - espressif/mqtt
 - idf
 - joltwallet/littlefs
-manifest_hash: 7c49584af7a2789ca1f47112e8ee32d0f4d8a775ada31edc03b64184b368d63f
+manifest_hash: ffe44cb9185f4bf47a400496521fe8a5b1920d9465f8f7ddc49f02a9d5337803
 target: esp32s3
 version: 3.0.0

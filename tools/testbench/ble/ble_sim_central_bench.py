@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """BLE throughput with the ECU simulator as the central (ble_central_bench).
 
-The simulator (WiCAN-PRO hardware, USB-NCM at 192.168.8.1) runs the
+The simulator (ECU sim v2, its REST over the USB network link) runs the
 `ble_central_bench` component: a NimBLE central that connects to the DUT,
 tunes the link like esp-idf's throughput_app (MTU 517, DLE 251, 7.5 ms,
 PHY) and runs timed GATT tests. This PC script only drives it over HTTP
@@ -22,7 +22,7 @@ Verdict BLE THROUGHPUT PASS = at 1M: notify >= 300 kbps and write >= 400
 kbps (the reference minus margin), every tunnel transfer ok + exact, 0
 pairing failures; 2M reported. METRIC lines for the benchboard.
 
-Usage: python tools/testbench/ble/ble_sim_central_bench.py [--sim 192.168.8.1]
+Usage: python tools/testbench/ble/ble_sim_central_bench.py [--sim 10.8.8.1]
            [--dut 10.42.1.194] [--phys 1m,2m] [--seconds 60] [--passkey 421337]
 """
 import argparse
@@ -115,6 +115,33 @@ def dut_api(dut, path, timeout=5, ap_fallback=True):
 
 
 DUT_VIA = "rpi001"
+
+
+def dut_open_pairing(dut):
+    """Ask the DUT to open pairing for one central (POST /api/ble/pairing,
+    2026-12-05), through the bench Pi when the PC has no route. The DUT has
+    Bluetooth on as found here, so its pairing window is as found too: closed
+    unless the unit was started a moment ago. Nothing is stored: the opening
+    ends with the simulator's pairing or with its time. Returns what it did,
+    in words. A unit without a window (or an older firmware) is left alone."""
+    st, ble = dut_api(dut, "/api/ble", ap_fallback=False)
+    if st != 200 or not isinstance(ble, dict) or not ble.get("pairing_window_s"):
+        return "no pairing window on the DUT"
+    if ble.get("pairing_enabled"):
+        return f"pairing is open on the DUT ({ble.get('pairing_left_s')} s left)"
+    st, b = api(dut, "/api/ble/pairing", "POST", {"open": True}, timeout=5)
+    if st == 0:
+        try:
+            out = subprocess.run(["ssh", "-o", "BatchMode=yes", DUT_VIA,
+                                  "curl -s -m 5 -X POST -H 'Content-Type: application/json' "
+                                  f"-d '{{\"open\":true}}' {dut}/api/ble/pairing"],
+                                 capture_output=True, text=True, timeout=20).stdout
+            b = json.loads(out or "{}")
+            st = 200 if b.get("ok") else 0
+        except Exception as e:  # noqa: BLE001
+            return f"pairing not opened on the DUT: {e}"[:90]
+    return (f"pairing opened on the DUT for {b.get('pairing_left_s')} s" if st == 200
+            else f"pairing not opened on the DUT: {st} {str(b)[:60]}")
 
 
 class Sim:
@@ -245,6 +272,8 @@ def leg(sim, base, dut, phy, seconds, passkey):
     if st.get("state") != "idle":
         return {}
 
+    # the simulator pairs with the passkey: the DUT's pairing has to be open for it
+    print(f"  {tag}: {dut_open_pairing(dut)}", flush=True)
     s, b = sim.post({"action": "connect"})
     st = sim.wait_state(("connected", "idle"), 60)
     peer = st.get("peer", {})
@@ -333,7 +362,8 @@ def leg(sim, base, dut, phy, seconds, passkey):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--sim", default="192.168.8.1")
+    ap.add_argument("--sim", default=sim_net.sim_host(),
+                    help="the simulator's host (found over its USB network link)")
     ap.add_argument("--dut", default="10.42.1.194")
     ap.add_argument("--phys", default="1m,2m")
     ap.add_argument("--seconds", type=int, default=60)

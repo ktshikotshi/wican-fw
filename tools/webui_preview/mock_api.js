@@ -14,23 +14,52 @@
   if ((window.__mockPreset || {}).wifi) ov("wifi_manager", window.__mockPreset.wifi);
   ov("ble_manager", { enabled: false });
   /* a probe's own Bluetooth values, e.g. { enabled: true, ble_ram_profile: "lean" } (2026-10-31) */
-  if ((window.__mockPreset || {}).ble) ov("ble_manager", window.__mockPreset.ble);
+  /* a preset that switches Bluetooth on stands for a device that runs it, which holds a passkey of its owner's
+     (2026-12-04: the device refuses the factory one); a probe of a device from before that rule names 123456 */
+  if ((window.__mockPreset || {}).ble) ov("ble_manager", { ...(window.__mockPreset.ble.enabled ? { passkey: 421337 } : {}), ...window.__mockPreset.ble });
   ov("mqtt_manager", { enabled: true, broker: "mqtt://10.42.0.1:1883", topic_prefix: "wican" });
+  /* a probe's own MQTT values, e.g. { enabled: false } (2026-11-03, the Status row) */
+  if ((window.__mockPreset || {}).mqtt) ov("mqtt_manager", window.__mockPreset.mqtt);
   ov("ha_webhooks", { enabled: true, url: "http://homeassistant.local:8123/api/webhook/8f4a21be", interval_s: 15 });
   ov("data_destinations", { enabled: true, destinations: [
-    { name: "dest1", type: "mqtt", enabled: true, url: "~/autopid", period_s: 5, auth: "none", auth_token: "", auth_name: "", basic_username: "", basic_password: "", api_key: "", query: "", cert_set: "", car_model: "", retain: true, full_first: true },
-    { name: "cloud", type: "https", enabled: true, url: "https://telemetry.example.com/wican", period_s: 30, auth: "bearer", auth_token: "", auth_name: "", basic_username: "", basic_password: "", api_key: "", query: "src=wican", cert_set: "homeca", car_model: "", retain: true, full_first: true },
-    { name: "abrp", type: "abrp", enabled: false, url: "", period_s: 10, auth: "api_key_query", auth_token: "", auth_name: "", basic_username: "", basic_password: "", api_key: "", query: "", cert_set: "", car_model: "hyundai:ioniq5:22:77", retain: true, full_first: true },
+    { name: "dest1", type: "mqtt", enabled: true, url: "~/autopid", period_s: 5, auth: "none", auth_token: "", auth_name: "", basic_username: "", basic_password: "", api_key: "", query: "", cert_set: "", car_model: "", retain: true, full_first: true, networks: "" },
+    { name: "cloud", type: "https", enabled: true, url: "https://telemetry.example.com/wican", period_s: 30, auth: "bearer", auth_token: "", auth_name: "", basic_username: "", basic_password: "", api_key: "", query: "src=wican", cert_set: "homeca", car_model: "", retain: true, full_first: true, networks: "HomeWiFi,Garage" },
+    { name: "abrp", type: "abrp", enabled: true, url: "", period_s: 10, auth: "api_key_query", auth_token: "", auth_name: "", basic_username: "", basic_password: "", api_key: "", query: "", cert_set: "", car_model: "hyundai:ioniq5:22:77", retain: true, full_first: true, networks: "Garage" },
   ] });
+  /* "when to send" (2026-12-14): a probe's own rules for the first row, e.g. { only_car_online: true }; a row
+     without the keys is a table stored before that day (both rules off) */
+  if ((window.__mockPreset || {}).webhookKeepOpen === false) S.ha_webhooks.values.keep_open = false;
+  if ((window.__mockPreset || {}).destTable) S.data_destinations.values.destinations = window.__mockPreset.destTable;
+  if ((window.__mockPreset || {}).destRules) Object.assign(S.data_destinations.values.destinations[0], window.__mockPreset.destRules);
   ov("autopid", { enabled: true, vehicle: "Corolla 2021" });
+  /* a probe's own Automate values, e.g. { custom_init: "STP53;ATSH726" } (2026-11-11) */
+  if ((window.__mockPreset || {}).autopid) ov("autopid", window.__mockPreset.autopid);
+  /* the word of a chain that the OBD chip stores at every send (a protocol preset, a link word): the firmware's rule */
+  const storesWord = (chain) => String(chain || "").split(";").map((e) => e.replace(/[ \t]/g, "").toUpperCase())
+    .find((s) => s.startsWith("ATLNK") || (s !== "STPC" && /^(STP|VTP)[0-9A-F]{1,3}$/.test(s))) || "";
+  /* the type inits the device holds (stats.held): read at its boot, like the firmware, so a
+     save shows here after a restart alone (a probe may write state.held itself) */
+  const HELD_AT_BOOT = {};
+  for (const k of ["std_init", "custom_init", "specific_init"]) {
+    const w = storesWord(S.autopid && S.autopid.values[k]);
+    if (w) HELD_AT_BOOT[k] = w;
+  }
   if ((window.__mockPreset || {}).j1939Active === true) ov("j1939", { enabled: true, mode: "active" });
   else if ((window.__mockPreset || {}).j1939Listening === true) ov("j1939", { enabled: true });
   ov("data_logger", { enabled: false });
+  /* store and forward (2026-11-06): the data_logger document a scene wants
+     (e.g. {enabled:true, format:"jsonl", autopid_log:"all"}) */
+  if ((window.__mockPreset || {}).logger) ov("data_logger", window.__mockPreset.logger);
   ov("vpn_manager", { enabled: true, type: "wireguard", address: "10.66.0.2", routes: "10.66.0.0/24", endpoint: "vpn.example.com", port: 51820 });
+  /* a probe's VPN setting (2026-11-06): after the defaults above, which would undo it */
+  if ((window.__mockPreset || {}).imuManager) ov("imu_manager", window.__mockPreset.imuManager);
+  if ((window.__mockPreset || {}).vpnManager) ov("vpn_manager", window.__mockPreset.vpnManager);
   ov("usb_host_manager", { enabled: true, role: "host" });
   /* the "gps_off" USB scene is a receiver ignored because the USB GPS receiver switch
      is off (usb_acm_cli v2, issue #978: `gps` default true, `console` default false) */
   if ((window.__mockPreset || {}).usb === "gps_off") ov("usb_acm_cli", { gps: false });
+  /* a probe's order of the GPS sources (usb_acm_cli.gps_sources, 2026-12-11) */
+  if ((window.__mockPreset || {}).gpsSources !== undefined) ov("usb_acm_cli", { gps_sources: window.__mockPreset.gpsSources });
   /* the carrier settings the wizard relays to the dongle (Quick Setup's USB step) */
   ov("espnetlink", { apn: "", apn_user: "", apn_password: "" });
   ov("event_manager", {
@@ -43,19 +72,56 @@
     ],
   });
 
+  /* a probe's own rules (2026-12-03, probe_groups.mjs) */
+  if ((window.__mockPreset || {}).eventManager) ov("event_manager", window.__mockPreset.eventManager);
+
   const now = () => Math.floor(Date.now() / 1000);
 
   /* what GET /api/sleep (and a hold) answer: the countdown counted down from the first read */
+  /* what GET /api/imu answers (2026-12-16); `tick`: a read moves a running measurement on */
+  const imuStatus = (tick) => {
+    const m = state.imu, base = { activity: "stationary", accel: m.accel === undefined ? { x: 0.018, y: -0.989, z: -0.129 } : m.accel, temp: 34.5, live: !!m.live };
+    if (!m.live) return { ...base, bump: null };
+    if (tick && m.state === "measuring" && !m.moving) {
+      m.progress = Math.min(100, m.progress + 34);
+      if (m.progress >= 100) { m.state = "level"; m.starts = 0; m.bend = false; m.time = Math.floor(Date.now() / 1000); }
+    }
+    const w = Math.sin(Date.now() / 900), known = m.state === "ready";
+    return { ...base, ts_ms: 123456, gyro: m.gyro === undefined ? { x: -1.08, y: -0.64, z: -1.38 } : m.gyro, rate: 50, accel_range: 2, gyro_range: 500,
+      level: { state: m.state, progress: m.state === "measuring" ? m.progress : 0, moving: m.state === "measuring" && !!m.moving, failed: !!m.failed,
+        starts: m.state === "level" ? m.starts : 0, bend: m.state === "level" && !!m.bend, time: m.time },
+      car: m.state === "none" || m.state === "measuring" ? null : m.car || { yaw_rate: +(9 * w).toFixed(2), accel: known ? +(0.31 * w).toFixed(3) : null,
+        corner: known ? +(0.22 * w).toFixed(3) : null, pitch: known ? 1.2 : null, roll: known ? -0.8 : null },
+      bump: { g: 0.42, axes: 4, age_s: 12 }, samples: 6000, errors: 0, late: 0,
+      streams: { websocket: { listening: false, frames: 0, samples: 0, dropped: 0 }, bluetooth: { listening: false, frames: 0, samples: 0, dropped: 0 } } };
+  };
   const sleepStatus = () => {
     const sm = (S.sleep_manager && S.sleep_manager.values) || {};
     const sp = state.sleepPending;
     if (sp && !sp.t0) sp.t0 = Date.now();
     const left = sp ? Math.max(0, Math.ceil(sp.in_s - (Date.now() - sp.t0) / 1000)) : 0;
     const hold = sp && state.holdUntil > Date.now() ? Math.ceil((state.holdUntil - Date.now()) / 1000) : 0;
-    return { enabled: sm.enabled !== false, state: sp && sm.enabled !== false ? "low_voltage" : "normal", voltage: state.batteryV,
+    /* a client's requests (2026-12-01): state.keepAwake = { until: ms, by } is a
+       keep-awake lease; a sleep that was asked for is state.sleepPending =
+       { cause: "request", in_s, wake_after_s, by } */
+    const ka = state.keepAwake && state.keepAwake.until > Date.now() ? state.keepAwake : null;
+    const asked = sp && sp.cause === "request" ? sp : null;
+    return { enabled: sm.enabled !== false, state: sp && !asked && sm.enabled !== false ? "low_voltage" : "normal", voltage: state.batteryV,
+      keep_awake_s: ka ? Math.ceil((ka.until - Date.now()) / 1000) : 0, keep_awake_by: ka ? ka.by || "" : "",
+      wake_after_s: asked ? asked.wake_after_s || 0 : 0, request_by: asked ? asked.by || "" : "",
       sleep_v: (sm.sleep_mv || 13100) / 1000, wake_v: (sm.wake_mv || 13200) / 1000, naps: 0,
       pending: sp ? sp.cause : "none", sleep_in_s: left, critical_v: 11.9, critical_s: 300,
-      hold_s: hold, holds_left: 3 - state.holds, holds_max: 3 };
+      hold_s: hold, holds_left: 3 - state.holds, holds_max: 3,
+      activity_s: sp && state.logReadUntil > Date.now() ? Math.ceil((state.logReadUntil - Date.now()) / 1000) : 0,
+      activity_why: sp && state.logReadUntil > Date.now() ? "log" : "",
+      /* the short wake and the battery alerts (2026-12-10): state.shortWake = true is a boot that is up only
+         to send (a hold makes it a normal wake), state.batteryLow the warning given, state.protect the
+         protection's note { active, volts, time, count }, state.batteryLowLast the record of the last
+         warning { volts, time } */
+      short_wake: !!state.shortWake, short_wake_s: state.shortWake ? 30 : 0, alert_wakes: state.shortWake ? 1 : 0,
+      battery_low: !!state.batteryLow, battery_low_v: sm.batt_alert ? (sm.batt_alert_mv || 12100) / 1000 : 0,
+      battery_low_last: state.batteryLowLast || { volts: 0, time: 0 },
+      protect: state.protect || { active: false, volts: 0, time: 0, count: 0 } };
   };
   /* what /api/usb, /api/espnetlink, /api/usb/acm and /api/gps answer for the USB
      scene state.usb names (Quick Setup's USB step, 2026-10-07): "none",
@@ -64,8 +130,10 @@
      "espnetlink_home" (paired, WiCAN on the home WiFi: the dongle standing by),
      "eth" (an ASIX adapter with an address), "eth_nolink" (the adapter, no cable),
      "gps" (a u-blox receiver read by the console, with a fix), "gps_nofix" (the
-     receiver identified, the console off: read after the restart), "unknown" (a
-     memory stick). `device` on /api/usb is the enumerated device whatever its class
+     receiver identified, the console off: read after the restart), "gps_car" (the
+     receiver read, the fix served is the car's own: `car` before `usb` in
+     gps_sources), "car" (nothing on the connector, the car's fix), "unknown" (a
+     memory stick). A valid /api/gps names its source since 2026-12-02. `device` on /api/usb is the enumerated device whatever its class
      (the shape the GPS part needs from the firmware) */
   const usbScene = () => {
     const k = state.usb;
@@ -83,7 +151,9 @@
        them before its restart) */
     const health = { valid: true, lte_connected: true, attached: true, rssi_dbm: -67, operator: "ALDI Mobile", network_type: "eMTC", ip: "10.86.12.44", sim: "ready", stage: "connected", gps_fix: false, usb_data: true, age_s: 2 };
     const paired = { ...nl0, ...fw, paired: true, ssid: "ESPNetLink_894A5D", usb: { attached: false, pair_state: "done", cuts: 1, vbus_cycles: 0, errors: 0 } };
-    const fix = { valid: true, latitude: -25.344400, longitude: 131.036900, accuracy: 4, altitude: 88.8, speed: 0.3, heading: 270.5, satellites: 9, age_ms: 800 };
+    /* the car's own fix (car_gps): no satellites, the accuracy from its dilution of precision */
+    const carFix = { valid: true, source: "car", latitude: 48.858370, longitude: 2.294481, accuracy: 6, altitude: 35, speed: 15.83, heading: 123.4, satellites: 0, age_ms: 700 };
+    const fix = { valid: true, source: "usb", latitude: -25.344400, longitude: 131.036900, accuracy: 4, altitude: 88.8, speed: 0.3, heading: 270.5, satellites: 9, age_ms: 800 };
     const nofix = { valid: false };
     const ublox = { vid: "1546", pid: "01a7", class: "cdc", product: "u-blox 7 - GPS/GNSS Receiver" };
     /* /api/usb/acm since 2026-10-07: `reading` (the console enabled and its RX task on the
@@ -136,6 +206,8 @@
       case "eth_nolink": return { usb: { ...usb0, device_present: true, driver: "asix", attaches: 1, device: { vid: "0b95", pid: "772b", class: "vendor", product: "AX88772B" } }, nl: nl0, acm: off, gps: nofix };
       case "gps": return { usb: { ...usb0, device_present: true, attaches: 1, device: ublox }, nl: nl0, acm: { connected: true, reading: true, mode: "nmea", nmea_sentences: 412, gps: true, console: false }, gps: fix };
       /* the receiver read by default (issue #978), no fix yet */
+      case "gps_car": return { usb: { ...usb0, device_present: true, attaches: 1, device: ublox }, nl: nl0, acm: { connected: true, reading: true, mode: "nmea", nmea_sentences: 412, gps: true, console: false }, gps: carFix };
+      case "car": return { usb: usb0, nl: nl0, acm: off, gps: carFix };
       case "gps_nofix": return { usb: { ...usb0, device_present: true, attaches: 1, device: ublox }, nl: nl0, acm: { connected: true, reading: true, mode: "nmea", nmea_sentences: 23, gps: true, console: false }, gps: nofix };
       /* the receiver bound but ignored: the USB GPS receiver switch is off */
       case "gps_off": return { usb: { ...usb0, device_present: true, attaches: 1, device: ublox }, nl: nl0, acm: { connected: true, reading: false, mode: "console", nmea_sentences: 0, gps: false, console: false }, gps: nofix };
@@ -175,7 +247,7 @@
        identity file, the broker bit and HA's registration are toggles */
     apDefaultPassword: (window.__mockPreset || {}).apDefaultPassword === true,
     staConnected: (window.__mockPreset || {}).staConnected !== false,
-    mqttConnected: true,
+    mqttConnected: (window.__mockPreset || {}).mqttConnected !== false,   /* the broker bit (2026-11-03) */
     webhookUrl: undefined,            /* undefined = the ha_webhooks setting */
     vehicle: (window.__mockPreset || {}).vehicle || null,   /* null = no vehicle.json yet */
     /* the vehicle STORE (second pass): entries keyed by VIN or fp:<hash> */
@@ -187,6 +259,12 @@
        mock counts it down from the first read, then stops answering like a device that went to
        sleep (state.asleep; set it back to false to "wake" it) */
     sleepPending: (window.__mockPreset || {}).sleepPending || null,
+    /* store and forward (2026-11-06): what /api/logger's export{} block and
+       files count say, and a log read in progress (logReadS seconds of the
+       sleep extension left: /api/sleep activity_s) */
+    loggerExport: (window.__mockPreset || {}).loggerExport || null,
+    loggerFiles: (window.__mockPreset || {}).loggerFiles || 0,
+    logReadUntil: typeof (window.__mockPreset || {}).logReadS === "number" ? Date.now() + 1000 * window.__mockPreset.logReadS : 0,
     asleep: false,
     /* the USB connector as Quick Setup's USB step sees it (2026-10-07): a preset or
        __mockState.usb names the scene, usbScene() below spells it out; null = the
@@ -198,6 +276,87 @@
        on the home WiFi and WiCAN joined it) */
     offline: false,
     linkAnswers: false,
+    /* the app tokens of the admin password (2026-11-29, GitHub issue #1106):
+       appTokens = what GET /api/auth/tokens lists (a probe presets
+       __mockPreset.appTokens; null = a firmware without the routes, 404),
+       appTokenLists counts the reads, appTokenDeletes keeps the query of
+       every DELETE /api/auth/token as it was sent (the name's encoding), and
+       appTokenRefuse = {status, error} answers the DELETEs with that (403:
+       the browser is signed in with a token, not with the password) */
+    appTokens: (window.__mockPreset || {}).appTokens !== undefined ? window.__mockPreset.appTokens : [],
+    appTokenLists: 0,
+    appTokenDeletes: [],
+    appTokenRefuse: null,
+    /* the security log (2026-12-04): securityLog = the records that
+       GET /api/security/log gives, newest first (a probe presets
+       __mockPreset.securityLog; null = a firmware without the route, 404),
+       securityLogReads keeps the query of every read as it was sent */
+    securityLog: (window.__mockPreset || {}).securityLog !== undefined ? window.__mockPreset.securityLog : [
+      { seq: 7, class: "data", event: "data_read", via: "http", who: "192.168.80.2", detail: "dl_1796371200.db", time: 1796375100, iso: "2026-12-04T09:05:00Z", boot: 2, uptime_s: 522, count: 1, span_s: 0 },
+      { seq: 6, class: "data", event: "data_read", via: "http", who: "192.168.80.30", detail: "export", time: 1796375000, iso: "2026-12-04T09:03:20Z", boot: 2, uptime_s: 422, count: 37, span_s: 74 },
+      { seq: 5, class: "access", event: "login", via: "http", who: "192.168.80.2", detail: "", time: 1796374990, iso: "2026-12-04T09:03:10Z", boot: 2, uptime_s: 412, count: 1, span_s: 0 },
+      { seq: 4, class: "access", event: "login_failed", via: "http", who: "192.168.80.2", detail: "", time: 1796374950, iso: "2026-12-04T09:02:30Z", boot: 2, uptime_s: 372, count: 2, span_s: 9 },
+      { seq: 3, class: "change", event: "settings", via: "http", who: "192.168.80.2", detail: "wifi_manager", time: 1796371200, iso: "2026-12-04T08:00:00Z", boot: 1, uptime_s: 95, count: 1, span_s: 0 },
+      { seq: 2, class: "change", event: "password", via: "http", who: "192.168.80.2", detail: "set", time: 0, iso: "", boot: 1, uptime_s: 61, count: 1, span_s: 0 },
+      { seq: 1, class: "change", event: "factory_reset", via: "button", who: "", detail: "", time: 0, iso: "", boot: 1, uptime_s: 3, count: 1, span_s: 0 }],
+    securityLogReads: [],
+    /* the address the mock's own browser has in the log (a probe presets __mockPreset.securityLogYou) */
+    securityLogYou: (window.__mockPreset || {}).securityLogYou !== undefined ? window.__mockPreset.securityLogYou : "192.168.80.2",
+    /* the admin password (2026-12-04): what the device knows. A probe presets
+       __mockPreset.auth = {required, password, session, mandatory}:
+       `required` is the setting "Require a password", `password` the one
+       stored (null = none), `session` whether this browser has logged in,
+       `mandatory` a firmware that makes the password mandatory (a stored one
+       is asked for whatever the switch says and cannot be removed; while
+       none is stored only the first password can be set). The page reloads itself
+       after a login and a logout, so `session` is kept in sessionStorage and
+       outlives the reload as the device's cookie would. null = a firmware
+       without the routes (404). authPosts keeps every POST to /api/auth/*
+       (path and body), authGated counts the requests refused with 401. */
+    auth: (() => {
+      const p = (window.__mockPreset || {}).auth;
+      if (p === null) return null;
+      const a = Object.assign({ required: false, password: null, session: false, fails: 0, mandatory: false }, p || {});
+      try { const kept = sessionStorage.getItem("mockAuth"); if (kept) Object.assign(a, JSON.parse(kept)); } catch { /* no storage */ }
+      return a;
+    })(),
+    authPosts: [],
+    authGated: 0,
+    /* HTTPS (2026-12-05): what GET /api/auth/state says about the second
+       server. A probe presets __mockPreset.https with the members it wants
+       otherwise ({enabled, running, port, secure, plain_http, fingerprint,
+       not_after}); null = a firmware without it (no `https` in the answer).
+       `sent_on: true` is a unit that sends a request in clear on to https
+       (the setting "Plain http from the home network"): a fetch then fails,
+       as it does in a browser (a page in clear may not follow to another
+       scheme), and one that asks not to follow gets the opaque redirect.
+       sentOnAsks counts the requests such a unit was asked, manualAsks the
+       requests that asked not to follow (whatever the unit is). */
+    https: (() => {
+      const p = (window.__mockPreset || {}).https;
+      if (p === null) return null;
+      return Object.assign({ enabled: true, running: true, port: 443, secure: false, plain_http: "serve",
+        fingerprint: "3A:7F:0C:91:E4:5B:D2:68:1F:A0:47:C3:9E:25:B6:0D:F8:72:4A:E1:5C:93:0B:D7:6E:14:A9:CF:38:82:5D:F0",
+        not_after: "2049-12-31", sent_on: false }, p || {});
+    })(),
+    sentOnAsks: 0,
+    manualAsks: 0,
+    /* the factory default mode's setup window (2026-12-04): a probe presets
+       __mockPreset.setup = {phase, left_s, admin_set, error} for a device
+       that is not set up (absent = a device in normal use). While it is
+       there the mock answers as the window does: the state says `setup`,
+       /api/setup/* works, every other route is 403. The probe stands in for
+       the button: it sets setup.phase = "stored" (the press), or
+       __mockState.offline (the restart). setupPosts keeps every body sent to
+       POST /api/setup/passwords, setupGated counts the 403s, setupReads the
+       reads of the state. */
+    setup: (() => {
+      const p = (window.__mockPreset || {}).setup;
+      return p ? Object.assign({ phase: "open", left_s: 180, admin_set: false, error: "" }, p) : null;
+    })(),
+    setupPosts: [],
+    setupGated: 0,
+    setupReads: 0,
     /* the connection test (2026-10-06, POST/GET /api/wifi/try): tryResult =
        connected | password | not_found | refused | no_ip | timeout, the
        answer after tryDelayMs; tryMode "ap" refuses the POST (no station
@@ -207,8 +366,11 @@
     tryMode: (window.__mockPreset || {}).tryMode || "apsta",
     trial: null,
     tryPosts: 0,
+    imu: { live: false, state: "none", progress: 0, moving: false, failed: false, starts: 0, bend: false, time: 0,
+           ...((window.__mockPreset || {}).imu || {}) },
     holds: 0,                 /* POST /api/sleep/hold presses this boot (three allowed) */
     holdUntil: 0,
+    keepAwake: null,          /* a client's keep-awake lease: { until: ms, by } (2026-12-01) */
     /* the CAN link and autopid's bus guard (2026-10-03): null = a healthy 500k bus, nothing parked */
     canLink: (window.__mockPreset || {}).can || null,
     busGuard: (window.__mockPreset || {}).busGuard || null,
@@ -240,12 +402,17 @@
         { name: "Coolant", cmd: "01051", group: "default", period_ms: 5000, type: "std", parameters: [{ name: "Coolant", expression: "B2-40", unit: "°C", class: "temperature", min: -40, max: 215 }] },
         { name: "OilTemp", cmd: "2101AF1", group: "default", period_ms: 2000, type: "custom", parameters: [{ name: "OilTemp", expression: "B4-40", unit: "°C" }] },
       ],
-      filters: [{ id: "0x18DAF110", name: "SOC_BMS", expression: "B5/2", unit: "%", monitor_ms: 1000 }],
+      /* the shape a device stores (2026-11-23): until then this filter was a flat row with its ID as text under `id`,
+         a shape the firmware refuses, and the mock took it on a PUT, so no probe saw what a filter without an ID does */
+      filters: [{ frame_id: 0x18DAF110, monitor_ms: 1000, parameters: [{ name: "SOC_BMS", expression: "B5/2", unit: "%" }] }],
     },
     dash: { RPM: 843, Speed: 0, Coolant: 88, SOC_BMS: 71.5 },
     polls: 1200, groupOn: true,
     files: { "/data/scripts/hello.be": "# hello.be\nlog('hello from the mock')\n" },   /* /api/fs upload/download/delete of small text files (dashboard layout, scripts) */
     scriptBusy: false, runs: 0, checks: 0, stops: 0,   /* the Scripts page */
+    /* the ECU flash lock (2026-11-30): what GET /api/scripts/status?brief=1 says. null: a device
+       without the route (404). releaseKept: the record could not be erased, the lock opens for this start */
+    flashLock: { lock: "idle", commit: "", running: false }, flashStatusReads: 0, flashReleases: [], flashReleaseKept: false,
     gateCalls: 0, loggerFile: "",   /* the dashboard history pauses the gate to read the active file */
     logEpoch: Math.floor(Date.now() / 1000) - 7200,   /* the fresh log files' epoch, fixed at load */
     /* the configuration backup (issue #979, 2026-10-11): /api/backup/*. A probe
@@ -366,6 +533,16 @@
         stats: { rx_frames: 0, rx_data: 0, rx_tp_cm: 0, rx_tp_dt: 0, rx_diag: 0, rx_foreign: 0, queue_drops: 0, messages: 0, not_kept: 0, evicted: 0, long_evicted: 0, entries: 0, entries_max: 384, sources: 0, tp_open: 0, tp_max: 8 },
         tp: { started: 0, completed: 0, seq_errors: 0, timeouts: 0, aborted: 0, replaced: 0, open: 0, no_session: 0, orphan_dt: 0, bad_cm: 0 } });
 
+  /* the Bluetooth pairing window (2026-12-05), for /api/ble and /api/ble/pairing: how long an opening lasts,
+     and the state (read once from __mockBle.pairing; a probe empties __mockState.blePairingNow to set another) */
+  const bleWindow = (b, g) => g.window_s !== undefined ? g.window_s
+    : (b.bonding === false ? 0 : (b.pairing_window_min === undefined ? 5 : Number(b.pairing_window_min) || 0) * 60);
+  const blePairing = (b, g) => { if (!state.blePairingNow) { const f = g.pairing || {};
+      state.blePairingNow = { open: !!f.open, until: f.left_s ? Date.now() + f.left_s * 1000 : 0 }; }
+    return state.blePairingNow; };
+  /* the `https` member of the auth state: absent on a firmware without it */
+  const httpsDoc = () => { if (!state.https) return {};
+    const { sent_on, ...doc } = state.https; return { https: doc }; };
   const J = (o, status = 200) => ({
     ok: status < 300, status,
     headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json" : null) },
@@ -475,6 +652,18 @@
     else if (sc === "rolled_back") { offer("6.1.0-alfa.2", "none"); if (!state.fwLast) state.fwLast = { id: 6, target: "self", from: FW_INSTALLED, to: "6.1.0-alfa.2", state: "rolled_back", by: "app", error: "", time: 1784400100 }; }
     else if (sc === "yanked") { self.yank_reason = "boot loop on units with a card inserted"; offer("6.1.0-alfa.0", "none"); }
     else if (sc === "no_manifest") { self.reason = "no_manifest"; }
+    /* the stored release list address is plain http (2026-12-04): kept, not
+       used; every check ends not_https and the reason says the same */
+    else if (sc === "not_https") { self.reason = "not_https"; base.last_check = { time: 1784400000, ok: false, error: "not_https", etag_hit: false, age_s: 60, next_in_s: 1740, count: 1 }; }
+    /* the update server's certificate was refused (2026-12-08: the dates
+       are checked and the check says which "no" it was): the scene's name
+       is the word, `cert_expired`, `cert_future`, `cert_name`,
+       `cert_untrusted` or `cert` */
+    else if (/^cert(_|$)/.test(sc)) { self.latest = fwRelease(FW_INSTALLED, "2026-10-20", "Sixth alfa of the v6 firmware.");
+      base.last_check = { time: 1784400000, ok: false, error: sc, etag_hit: false, age_s: 60, next_in_s: 1740, count: 4 }; }
+    /* a download refused for its signature (2026-12-04): the job ends failed
+       with the code bad_signature and the session's sentence as its detail */
+    else if (sc === "bad_signature") { offer("6.1.0-alfa.2", "none"); if (!state.fwJob) state.fwJob = { id: 9, active: false, target: "self", version: "6.1.0-alfa.2", state: "failed", received: 4440064, total: 4440064, pct: 100, attempt: 1, error: "bad_signature", detail: "this firmware's signature is not valid", elapsed_s: 41 }; }
     base.job = state.fwJob;          /* the scene may have set them above */
     base.last_result = state.fwLast;
     return base;
@@ -532,26 +721,78 @@
       pending: cur.pending_profile === true, cars: state.vehicles.vehicles.length } : undefined;
   };
 
+  /* the image's signature (2026-12-04, item D1): __mockPreset.ota =
+     {signing, developer, file}. `signing`: the firmware names a key and
+     judges every upload. `developer`: the owner's developer mode (the
+     fw_update setting, applied at boot). `file`: what the uploaded file
+     carries, "trusted", "none", "unknown_key" or "damaged" (default none).
+     Without the preset the mock is a firmware that checks nothing. */
+  const otaPreset = () => (window.__mockPreset || {}).ota || {};
+  const otaUnsignedOk = () => !otaPreset().signing || otaPreset().developer === true;
+  state.otaUploads = [];
+  const OTA_WHY = { none: "this firmware is not signed", unknown_key: "this firmware is not signed by MeatPi",
+    damaged: "this firmware's signature is not valid" };
+
   const FIXED = {
     "/api/sdcard": () => J(sdDoc()),
     "/api/fw_update": () => J(fwStatus()),
+    "/api/ota/status": () => J({ state: "idle", received: 0, total: 0, error: "", partition: "ota_1", project_name: "", version: "",
+      source: "upload", signing: otaPreset().signing === true, unsigned_ok: otaUnsignedOk(),
+      signature: otaPreset().signing ? (state.otaUploads.length ? state.otaUploads[state.otaUploads.length - 1] : "unchecked") : "" }),
+    "/api/ota/upload": (full, method) => {
+      if (method !== "POST") return J({ error: "method" }, 405);
+      const file = otaPreset().file || "none";
+      state.otaUploads.push(otaPreset().signing ? file : "");
+      if (otaPreset().signing && file !== "trusted" && !otaUnsignedOk()) return J({ error: OTA_WHY[file], signature: file }, 403);
+      return J({ ok: true, received: 4435968, partition: "ota_1", reboot: true });
+    },
     "/api/status": () => J({
       usb: (window.__mockPreset || {}).usbStatus || undefined,
       sd: sdSummary(),
       vehicle: vehicleSummary(),
-      bits: { awake: true, sleep: false, sta_connected: state.staConnected !== false, mqtt_connected: state.mqttConnected !== false, ble_connected: false, sdcard_mounted: state.sdMounted !== false, ble_enabled: false, sta_enabled: true, ap_enabled: true, autopid_enabled: true, home_mode: false, drive_mode: false, smartconnect: false, sta_ap_overlap: false, time_synced: true, vpn_enabled: true, wake_voltage_ok: !state.sleepPending, eth_connected: false, autopid_idle: false, motion: false, sta_suspended: false, ap_suspended: false, ble_suspended: false },
+      bits: { awake: true, sleep: !!(state.sleepPending && state.sleepPending.cause === "request"), sta_connected: state.staConnected !== false, mqtt_connected: state.mqttConnected !== false, ble_connected: false, sdcard_mounted: state.sdMounted !== false, ble_enabled: false, sta_enabled: true, ap_enabled: true, autopid_enabled: true, home_mode: false, drive_mode: false, smartconnect: false, sta_ap_overlap: false, time_synced: true, vpn_enabled: true, wake_voltage_ok: !state.shortWake && !(state.sleepPending && state.sleepPending.cause !== "request"), eth_connected: false, autopid_idle: false, motion: false, sta_suspended: false, ap_suspended: false, ble_suspended: false },
       network_connected: true, uptime: "02:14:09", version: "v6.0.0-preview", partition: "ota_0",
       boot_count: 42, unexpected_resets: 1, device_id: "14c19f44e349",
       memory: { internal: { total: 274580, free: 71103, min_free: 63587, largest_block: 45056 }, psram: { total: 8272000, free: 7734508, min_free: 7524288 } }, /* no largest_block for PSRAM in the polled status (2026-10-03) */
       temp_c: 38.4,
-      health: { log_errors: 0, log_warnings: 7,
+      health: { log_errors: 0, log_warnings: 7, log_muted: 0,
         flash: { writes: 0, write_bytes: 0, erases: 0, erase_bytes: 0 },
         caps: { settings: { used: 34, cap: 40 }, cmdline: { used: 34, cap: 48 }, bridge_ep: { used: 14, cap: 24 } },
-        faults: S.__faults ? S.__faults.length : 1 },
+        faults: (S.__faults || (window.__mockPreset || {}).faults || [0]).length },
     }),
-    "/api/faults": () => J({ faults: S.__faults || (S.__faults = [
+    /* __mockPreset.faults (2026-11-12): a probe's own fault list, for the
+       System Monitor card and its info bubbles */
+    "/api/faults": () => J({ faults: S.__faults || (S.__faults = (window.__mockPreset || {}).faults || [
       { code: "registry_headroom", detail: "bridge_tr at 3/4", count: 1,
         first_time: 1784400000, last_time: 1784400000 }]) }),
+    /* the apps that hold an app token (2026-11-29, issue #1106): never a secret */
+    "/api/auth/tokens": () => {
+      state.appTokenLists++;
+      if (state.appTokens === null) return J({ error: "mock: no such route" }, 404);
+      return J({ auth_enabled: !!(S.http_server_manager && S.http_server_manager.values.auth_enabled), cap: 8, tokens: state.appTokens });
+    },
+    /* the security log (2026-12-04): read only, as security_log_http.c
+       answers: the three classes newest first (data since 2026-12-05),
+       ?class= one of them, ?limit= the newest N, the counts always of
+       everything the device holds */
+    "/api/security/log": (full, method) => {
+      if (state.securityLog === null) return J({ error: "mock: no such route" }, 404);
+      if (method !== "GET") return J({ error: "method not allowed" }, 405);
+      const query = (full || "").split("?")[1] || "", q = new URLSearchParams(query);
+      state.securityLogReads.push(query);
+      const cls = q.get("class"), lim = parseInt(q.get("limit") || "0", 10);
+      if (cls !== null && cls !== "access" && cls !== "change" && cls !== "data") return J({ error: "class is access, change or data" }, 400);
+      const all = state.securityLog;
+      let ev = cls ? all.filter((e) => e.class === cls) : all.slice();
+      if (lim > 0) ev = ev.slice(0, lim);
+      return J({ capacity: 128, clock_set: true, now: Math.floor(Date.now() / 1000), uptime_s: 3600,
+        boot: all.reduce((m, e) => Math.max(m, e.boot), 1), next_seq: all.reduce((m, e) => Math.max(m, e.seq), 0) + 1,
+        dropped: 0, write_fails: 0, bad_records: 0, loaded: true,
+        /* who asks, as a record of his would name him (2026-12-05); null = a firmware that does not say it */
+        ...(state.securityLogYou === null ? {} : { you: state.securityLogYou }),
+        counts: { access: all.filter((e) => e.class === "access").length, change: all.filter((e) => e.class === "change").length,
+          data: all.filter((e) => e.class === "data").length }, events: ev });
+    },
     "/api/wifi/try": (path, method, body) => {
       if (method === "POST") {
         const b = body || {};   /* handle() parsed it already */
@@ -572,7 +813,7 @@
       if (t.result === "no_ip") { o.channel = 6; o.took_ms = 10000; }
       return J(o);
     },
-    "/api/wifi/status": () => J({ enabled: true, sta_connected: state.staConnected !== false, ip: state.staConnected !== false ? "10.42.0.62" : "", ap_started: true, ap_default_password: state.apDefaultPassword === true, clients: 0, ap_ip: "192.168.0.10", dns: ["10.42.0.1", "1.1.1.1"],
+    "/api/wifi/status": () => J({ enabled: true, sta_connected: state.staConnected !== false, ssid: state.staConnected !== false ? "HomeWiFi" : "", ip: state.staConnected !== false ? "10.42.0.62" : "", ap_started: true, ap_default_password: state.apDefaultPassword === true, clients: 0, ap_ip: "192.168.0.10", dns: ["10.42.0.1", "1.1.1.1"],
       sta_attempt: { ssid: "HomeWiFi", reason: 204, fail_count: 3, deprioritised: true } }),
     /* the ABRP coverage of the live snapshot (2026-10-13): which Iternio fields the
        parameter names provide, which planning fields are missing and the name that
@@ -580,12 +821,24 @@
     "/api/destinations/abrp": () => J({ present: ["elevation", "heading", "lat", "lon", "speed", "utc"],
       missing: [{ field: "soc", parameter: "SOC" }, { field: "power", parameter: "HV_W" }, { field: "is_charging", parameter: "CHARGING" },
         { field: "is_dcfc", parameter: "CHARGING_DC" }, { field: "is_parked", parameter: "PARK_BRAKE" }], period_floor_s: 5, request_gap_ms: 2500 }),
-    "/api/destinations": () => J({ enabled: S.data_destinations.values.enabled !== false, running: true, network: true, mqtt: true, abrp_pacer: { gap_ms: 2500, waits: 12, waited_ms: 7400, last_request_age_s: 3 },
+    /* `ssid`, `networks`, `on_network`, `skipped_network` since 2026-11-08 (Active on): the mock's station is on HomeWiFi */
+    /* `car_online`, `only_car_online`, `only_on_change`, `skipped_car_silent`, `skipped_unchanged` since 2026-12-14
+       (when to send): the mock's car answers unless a probe presets carOnline false */
+    "/api/destinations": () => J({ enabled: S.data_destinations.values.enabled !== false, running: true, network: true, mqtt: true, car_online: (window.__mockPreset || {}).carOnline !== false, ssid: "HomeWiFi", abrp_pacer: { gap_ms: 2500, waits: 12, waited_ms: 7400, last_request_age_s: 3 },
       destinations: (S.data_destinations.values.destinations || []).map((d, i) => ({ name: d.name, type: d.type, enabled: d.enabled !== false, url: d.url, period_s: d.period_s, auth: d.auth,
+        networks: d.networks || "", on_network: !d.networks || String(d.networks).split(",").map((s) => s.trim()).includes("HomeWiFi"),
+        skipped_network: (!d.networks || String(d.networks).split(",").map((s) => s.trim()).includes("HomeWiFi")) ? 0 : 9,
+        only_car_online: !!d.only_car_online, only_on_change: !!d.only_on_change, skipped_car_silent: d.only_car_online ? 268 : 0, skipped_unchanged: d.only_on_change ? 41 : 0, keep_open: !!d.keep_open,
         has_token: i === 1, has_api_key: false, cert_set: d.cert_set, success: i === 0 ? 412 : 0, fail: i === 1 ? 3 : 0, skipped_offline: 0, consecutive_failures: i === 1 ? 3 : 0,
         backoff_s: i === 1 ? 10 : 0, next_in_s: 4, last_status: i === 1 ? 503 : (i === 0 ? 0 : 0), last_error: i === 1 ? "http=503" : "", last_error_time: i === 1 ? new Date().toISOString() : "",
         last_ok_time: i === 0 ? new Date().toISOString() : "", full_sent: i === 1 })) }),
-    "/api/webhook": () => J({ url: state.webhookUrl !== undefined ? state.webhookUrl : S.ha_webhooks.values.url, enabled: true, interval: 15, manual_override: false, data_mode: "changed", gzip: false, status: "ok", last_post: new Date().toISOString(), retries: 0, success_count: 512, fail_count: 3, last_error: "", last_error_time: "" }),
+    "/api/webhook": () => J({ url: state.webhookUrl !== undefined ? state.webhookUrl : S.ha_webhooks.values.url, enabled: true, interval: 15, manual_override: false, data_mode: "changed", gzip: false, keep_open: S.ha_webhooks.values.keep_open !== false, connection: { open: true, opened: 2, reused: 510, resent: 1 },
+      /* Active on (2026-11-08): the station is on HomeWiFi */
+      networks: S.ha_webhooks.values.networks || "", on_network: !S.ha_webhooks.values.networks || String(S.ha_webhooks.values.networks).split(",").map((s) => s.trim()).includes("HomeWiFi"),
+      status: "ok", last_post: new Date().toISOString(), retries: 0, success_count: 512, fail_count: 3, last_error: "", last_error_time: "",
+      /* why the last push's addresses failed (2026-11-22): none here; a probe presets a failing unit through
+         __mockPreset.webhook, which lies over the whole answer (so it can drop `failures` too, an older unit) */
+      failures: [], ...((window.__mockPreset || {}).webhook || {}) }),
     /* `network` + `paused` since 2026-10-11 (issue #976); a probe presets the state through __mockPreset.vpn */
     "/api/vpn": () => J({ state: "connected", type: "wireguard", endpoint: "vpn.example.com:51820", network: "HomeWiFi", paused: false, routes: ["10.66.0.0/24"], ts_ip: "", ts_peers: 0, derp: false, reason: "", connects: 1, failures: 0, uptime_s: 8040, ...((window.__mockPreset || {}).vpn || {}) }),
     "/api/usb": () => J(usbScene() ? usbScene().usb : { enabled: true, device_present: true, host_active: true, eth_connected: true, driver: "cdc_ncm", ip: "192.168.7.2", attaches: 1 }),
@@ -621,19 +874,38 @@
        System > Maintenance cards from web/diag.js. A probe sets
        window.__mockPreset.diag = {down:true} for a chip that did not come up,
        {chip22:true} for a chip left on V2.3.22 (the update offer),
+       {damaged:true} for a chip whose stored identity is damaged (issue
+       #1023, 2026-11-12: fw.chip reads the device's words, fw.damaged true),
        {updating:true} for an update in progress; the wire tools and the
        self-test answer from state.diagProbe / state.diagSelftest, set by
        their POSTs. fw.chip keeps the chip's own words (MIC3624 V2.3.24):
        the page names the version alone (Ali, 2026-11-01) */
     "/api/obd_chip": () => { const d = (window.__mockPreset && window.__mockPreset.diag) || {}; const down = !!d.down;
-      return J({ ready: !down, claim: "none", client_idle_ms: 4294967295, baud: down ? 0 : 2000000,
-        eeprom_guard: { rewrites: 0, blocked: 0, protocol_saves: 0, memory_off: 1 },
+      /* the update job (2026-11-08, the Quick Setup prompt): a POST starts a
+         stream of 3557 records over diag.updateMs (3000 by default), then the
+         chip is away for a second (its fresh bring-up) and reads the packaged
+         version; diag.updateFail = "ESP_ERR_TIMEOUT" ends the stream at record
+         1248 with that error and the chip stays on V2.3.22. Since
+         2026-11-21 `fw.power_on` (this start began with the power coming
+         on: true unless diag.noPowerOn), and the update route refuses with
+         409 + power_cycle in any other start */
+      const job = state.diagJob; const el = job ? Date.now() - job.t0 : -1; const ms = typeof d.updateMs === "number" ? d.updateMs : 3000;
+      const streaming = !!job && el < ms; const restarting = !!job && !d.updateFail && el >= ms && el < ms + 1000; const lifted = !!job && !d.updateFail && el >= ms;
+      const chip22 = !!d.chip22 && !lifted;
+      return J({ ready: !down && !restarting, claim: streaming ? "exclusive" : "none", client_idle_ms: 4294967295, baud: down ? 0 : 2000000,
+        eeprom_guard: { rewrites: 0, blocked: 0, protocol_saves: 0, memory_off: 1, app_resets: 0, hidden_bytes: 0, pp_restores: 0, memory_refused: 0, requests_held: 0, switch_owed: false, protocol_kept: 0, stored_protocol: "6" },
         uart: { rx_bytes: 18, rx_chunks: 1, rx_max_chunk: 18, rx_overflows: 0, rx_buffered: down ? 34 : 0, tx_bytes: 212 },
-        fw: { builtin: "V2.3.24", current: "V2.3.22, V2.3.24", chip: down ? "" : (d.chip22 ? "MIC3624 V2.3.22" : "MIC3624 V2.3.24"),
-          outdated: !down && !!d.chip22,
-          update: d.updating ? { running: true, lines: 1500, total: 3557, source: "builtin V2.3.24", done: false, last: "" }
+        fw: { builtin: "V2.3.24", current: "V2.3.22, V2.3.24", chip: down ? "" : d.damaged ? "ERR (stored identity damaged)" : (chip22 ? "MIC3624 V2.3.22" : "MIC3624 V2.3.24"),
+          outdated: !down && chip22 && !d.damaged, damaged: !down && !!d.damaged, power_on: !d.noPowerOn,
+          /* a chip that is down never answered the start-up's version
+             question: nothing written, `no_answer` (2026-11-21) */
+          update: down ? { running: false, lines: 0, total: 3557, source: "builtin V2.3.24", done: true, last: "ESP_ERR_TIMEOUT", no_answer: true }
+                : streaming ? { running: true, lines: Math.round(3557 * el / ms), total: 3557, source: "builtin V2.3.24", done: false, last: "" }
+                : (job && d.updateFail) ? { running: false, lines: 1248, total: 3557, source: "builtin V2.3.24", done: true, last: d.updateFail }
+                : d.updating ? { running: true, lines: 1500, total: 3557, source: "builtin V2.3.24", done: false, last: "" }
                              : { running: false, lines: 3557, total: 3557, source: "builtin V2.3.24", done: true, last: "ESP_OK" } },
         bringup: { wire: down ? [{ baud: 2000000, bytes: 0, prompt: false, hex: "" }, { baud: 115200, bytes: 2, prompt: false, hex: "FC 00" }] : [] },
+        reset: { pulses: down ? 1 : 0, refused: 0, wake_ms: down ? 1000 : 302, wake_ready: !down, wake_pulsed: down },
         subscribers: [{ idx: 0, name: "bridge", dropped: 0, queued: 0, depth: 64 }] }); },
     "/api/obd_chip/probe": () => J(state.diagProbe || { running: false, done: false, kind: "probe", baud: 0, seconds: 0, err: "", auto: { edges: 0, measured: 0, detected: 0 }, lines: [], raw: { baud: 0, total: 0, prompt: false, text: "", hex: "" } }),
     "/api/obd_chip/report": () => { const d = (window.__mockPreset && window.__mockPreset.diag) || {}; if (d.down) return J({ error: "the chip is not up or an update runs" }, 409);
@@ -648,12 +920,40 @@
     "/api/can/selftest": () => J(state.diagSelftest || { running: false, done: false, pass: false, verdict: "", refusal: "", bus: { baud_kbps: 0, live: false }, esp_heard: false, reply: "none", rpm: -1, took_ms: 0, steps: [], lines: [] }),
     "/api/bridges": () => J({ bridges: ((S.bridge_manager && S.bridge_manager.values.bridges) || []).map((b) => ({ ...b, up: b.enabled !== false, stats: { a2b_chunks: 0, b2a_chunks: 0, a2b_bytes: 0, b2a_bytes: 0, send_errors: 0, codec_errors: 0 } })) }),
     /* 2026-10-16: `bridge` = the enabled bridge on the server / channel, null when nothing uses it */
+    /* GET /api/ble (2026-12-04, item A7): whether the stored passkey is the factory one (the settings serve it as
+       null) and the pairing guard. A probe sets window.__mockBle = { pair_failed, pair_wait_s }.
+       The pairing window (2026-12-05): closed until POST /api/ble/pairing {"open":true}, then open for the stored
+       pairing_window_min (0, or bonding off: open with no end). A probe sets __mockBle.pairing = { open, left_s }
+       for the state as found, __mockBle.window_s for another length, __mockBle.no_window for a firmware
+       without the window; __mockState.blePairing lists the POSTs */
+    "/api/ble": () => { const b = (S.ble_manager && S.ble_manager.values) || {}; const g = window.__mockBle || {};
+      const p = blePairing(b, g); const left = p.open && p.until ? Math.max(0, Math.round((p.until - Date.now()) / 1000)) : 0;
+      const open = p.open && (!p.until || left > 0);
+      return J({ enabled: !!b.enabled, connected: false, secured: false, pairing_enabled: g.no_window ? true : open,
+        ...(g.no_window ? {} : { pairing_left_s: left, pairing_window_s: bleWindow(b, g) }), max_payload: 20,
+        passkey_factory: b.passkey === undefined || b.passkey === 123456, pair_failed: g.pair_failed || 0, pair_wait_s: g.pair_wait_s || 0 }); },
+    "/api/ble/pairing": (full, method, body) => { if (method !== "POST") return J({ error: "POST only" }, 405);
+      const b = (S.ble_manager && S.ble_manager.values) || {}; const g = window.__mockBle || {};
+      let o = {}; try { o = typeof body === "string" ? JSON.parse(body) : (body || {}); } catch (_) { o = {}; }
+      if (typeof o.open !== "boolean") return J({ error: "open: true or false" }, 400);
+      state.blePairing = [...(state.blePairing || []), o.open];
+      if (o.open && !b.enabled) return J({ error: "Bluetooth is off" }, 409);
+      const win = bleWindow(b, g);
+      state.blePairingNow = o.open ? { open: true, until: win ? Date.now() + win * 1000 : 0 } : { open: false, until: 0 };
+      return J({ ok: true, pairing_enabled: o.open, pairing_left_s: o.open ? win : 0 }); },
+    "/api/ble/pairing/reset": (full, method) => { if (method !== "POST") return J({ error: "POST only" }, 405);
+      const g = window.__mockBle || {}; const n = g.pair_failed || 0;
+      window.__mockBle = { ...g, pair_failed: 0, pair_wait_s: 0 }; state.blePairResets = (state.blePairResets || 0) + 1; return J({ ok: true, forgotten: n }); },
     "/api/sockets": () => { const br = (S.bridge_manager && S.bridge_manager.values.bridges) || []; const on = (n) => { const b = br.find((x) => x.enabled !== false && (x.a === n || x.b === n)); return b ? b.name : null; };
-      return J({ servers: ((S.socket_manager && S.socket_manager.values.servers) || []).map((s) => ({ ...s, up: true, bridge: on(s.name), stats: { clients: 0, bytes_in: 0, bytes_out: 0, rx_drops: 0, tx_drops: 0, reconnects: 1, refused: 0 } })) }); },
+      return J({ servers: ((S.socket_manager && S.socket_manager.values.servers) || []).map((s) => ({ ...s, up: true, bridge: on(s.name), stats: { clients: 0, bytes_in: 0, bytes_out: 0, rx_drops: 0, tx_drops: 0, reconnects: 1, refused: 0,
+        /* turned away because they were not on the unit's own access point or USB link while the server's
+           allow_lan is off (2026-12-04); a probe sets window.__mockRefusedLan = { <server name>: n } */
+        refused_lan: (window.__mockRefusedLan || {})[s.name] || 0 } })) }); },
     "/api/ws": () => { const br = (S.bridge_manager && S.bridge_manager.values.bridges) || []; const on = (n) => { const b = br.find((x) => x.enabled !== false && (x.a === n || x.b === n)); return b ? b.name : null; };
       return J({ channels: ((S.websocket_manager && S.websocket_manager.values.channels) || []).map((c) => ({ ...c, up: c.enabled !== false, bridge: on(c.name), stats: { clients: 0, frames_in: 0, frames_out: 0, bytes_in: 0, bytes_out: 0, rx_drops: 0, tx_drops: 0, refused: 0 } })) }); },
     "/api/autopid": () => { state.polls += state.groupOn ? 4 : 0; const nowUs = Date.now() * 1000; return J({
-      groups: [{ name: "default", enabled: state.groupOn, period_ms: 1000 }],
+      /* a probe's own groups with their gates (2026-12-03, probe_groups.mjs) */
+      groups: (window.__mockPreset || {}).groupsLive || [{ name: "default", enabled: state.groupOn, period_ms: 1000 }],
       params: Object.entries(state.dash).map(([name, value]) => ({
         name, value: value + (Math.random() - 0.5) * (name === "RPM" ? 40 : 2),
         unit: { RPM: "rpm", Speed: "km/h", Coolant: "°C", SOC_BMS: "%" }[name] || "",
@@ -661,7 +961,13 @@
       })).concat([{ name: "gps_speed", unit: "km/h", value: 61.6, ts_us: nowUs - 1.2e6, external: true }]),
       stats: { running: state.groupOn && !state.busGuard, paused_voltage: false, paused_bus: !!state.busGuard, paused_diag: false, polls_ok: state.polls, polls_failed: 2, pids: 4, filters: 1,
         passive_ok: 0, passive_failed: 0, passive_published: 0, passive_requested: 0, passive_refused: 0, j1939_listening: j1939Listening() || j1939Active(), j1939_active: j1939Active(),
-        period_floor_ms: 50, sub_floor_pids: 0, now_us: nowUs },
+        period_floor_ms: 50, sub_floor_pids: 0, now_us: nowUs,
+        /* the buses the rows ask on (2026-11-11): state.buses = what a probe wants to see, e.g. a resting bus */
+        buses: state.buses || { now: "obd", changes: 0, obd: { ok: state.polls, failed: 0 },
+          ms: { ok: 0, failed: 0, parks: 0, parked: false, retry_s: 0 }, sw: { ok: 0, failed: 0, parks: 0, parked: false, retry_s: 0 },
+          ch: { ok: 0, failed: 0, parks: 0, parked: false, retry_s: 0 } },
+        /* a type init with a word the OBD chip stores: not sent, its PIDs on the car's OBD protocol wait (2026-11-11) */
+        held: state.held || HELD_AT_BOOT },
       /* the bus guard (2026-10-03): state.busGuard = a parked poller's reason */
       bus_guard: state.busGuard
         ? { bus: "live", bus_kbps: 250, verdict: "park", parked: true, reason: state.busGuard }
@@ -677,35 +983,45 @@
       { event: "autopid.pid_failed", description: "a poll failed", keys: [{ key: "pid", type: "string" }, { key: "streak", type: "integer" }] },
       { event: "autopid.dtc", description: "a NEW trouble code appeared", keys: [{ key: "code", type: "string" }, { key: "status", type: "string" }, { key: "mil", type: "boolean" }] },
       { event: "wifi.sta", description: "the STA link came up (connected=true, ssid) or dropped", keys: [{ key: "connected", type: "boolean" }, { key: "ssid", type: "string" }] },
-      { event: "imu.bump", description: "Bump/impact detected", keys: [{ key: "axes", type: "string" }] },
+      { event: "imu.bump", description: "Bump/impact detected", keys: [{ key: "axes", type: "integer" }, { key: "g", type: "number" }] },
       { event: "imu.motion", description: "Motion state changed", keys: [{ key: "state", type: "string" }] },
       { event: "battery.threshold", description: "Voltage crossed a watch threshold", keys: [{ key: "edge", type: "string" }, { key: "volts", type: "number" }] },
+      { event: "battery.low", description: "the battery stayed under the warning level of Power Saving", keys: [{ key: "volts", type: "number" }, { key: "level", type: "number" }] },
+      { event: "battery.protect", description: "the battery protection acted", keys: [{ key: "volts", type: "number" }] },
       { event: "status.bit", description: "A device status bit changed", keys: [{ key: "bit", type: "string" }, { key: "set", type: "boolean" }] },
       { event: "mqtt.rx", description: "an MQTT message arrived", keys: [{ key: "topic", type: "string" }, { key: "payload", type: "string" }] },
       { event: "vpn.state", description: "VPN tunnel state changed; paused while the station is on a network marked Pause VPN", keys: [{ key: "connected", type: "string" }, { key: "paused", type: "string" }, { key: "network", type: "string" }] },
     ]),
     "/api/events/actions": () => J([
-      { name: "log.note", params_schema: { type: "object", properties: { message: { type: "string" } } }, undoable: false },
-      { name: "mqtt.publish", params_schema: { type: "object", properties: { topic: { type: "string" }, payload: { type: "string" }, qos: { type: "integer" }, retain: { type: "boolean" } } }, undoable: false },
-      { name: "http.post", params_schema: { type: "object", properties: { url: { type: "string" }, body: { type: "string" } } }, undoable: false },
-      { name: "autopid.group", params_schema: { type: "object", properties: { group: { type: "string" }, enabled: { type: "boolean" }, period_ms: { type: "integer", minimum: 0 } }, required: ["group", "enabled"] }, undoable: true },
+      { name: "log.note", params_schema: { type: "object", properties: { message: { type: "string" } } }, undoable: false, asleep: "local" },
+      { name: "mqtt.publish", params_schema: { type: "object", properties: { topic: { type: "string" }, payload: { type: "string" }, qos: { type: "integer" }, retain: { type: "boolean" } } }, undoable: false, asleep: "net" },
+      { name: "http.post", params_schema: { type: "object", properties: { url: { type: "string" }, body: { type: "string" } } }, undoable: false, asleep: "net" },
+      { name: "autopid.group", params_schema: { type: "object", properties: { group: { type: "string" }, enabled: { type: "boolean" }, period_ms: { type: "integer", minimum: 0 } }, required: ["group", "enabled"] }, undoable: true, asleep: "no" },
       { name: "led.indicate", params_schema: { type: "object", properties: { r: { type: "integer" }, g: { type: "integer" }, b: { type: "integer" }, mode: { type: "string", enum: ["solid", "off", "blink_slow", "blink_fast"] } } }, undoable: true },
       { name: "led.clear", params_schema: { type: "object", properties: {} }, undoable: false },
-      { name: "script.run", params_schema: { type: "object", properties: { name: { type: "string" } } }, undoable: false },
-      { name: "obd.request", params_schema: { type: "object", properties: { cmd: { type: "string" } } }, undoable: false },
+      { name: "script.run", params_schema: { type: "object", properties: { name: { type: "string" } } }, undoable: false, asleep: "car" },
+      { name: "obd.request", params_schema: { type: "object", properties: { cmd: { type: "string" } } }, undoable: false, asleep: "car" },
+      { name: "can.send", params_schema: { type: "object", properties: { bus: { type: "string", enum: ["obd", "can", "ms", "sw", "ch"] }, id: { type: "string" }, data: { type: "string" }, ext: { type: "boolean" }, wake: { type: "boolean" }, bus_kbps: { type: "number" } }, required: ["bus"] }, undoable: false },
       { name: "autopid.dtc_scan", params_schema: { type: "object", properties: {} }, undoable: false },
       { name: "logger.gate", params_schema: { type: "object", properties: { enabled: { type: "boolean" }, reason: { type: "string" } } }, undoable: false },
     ]),
     "/api/events/values": () => J(["autopid.data", "autopid.", "battery.voltage", "time.iso", "time.epoch", "wifi.ssid", "wifi.connected"]),
-    "/api/events/rules": () => J(((S.event_manager && S.event_manager.values.rules) || []).map((r, i) => ({ name: r.name, enabled: r.enabled !== false, undo: !!r.undo, active: false, fired: i === 0 ? 3 : 0, last_fired_age_s: i === 0 ? 120 : -1 }))),
+    "/api/events/rules": () => J(((S.event_manager && S.event_manager.values.rules) || []).map((r, i) => ({ name: r.name, enabled: r.enabled !== false, undo: !!r.undo, active: false, fired: i === 0 ? 3 : 0, last_fired_age_s: i === 0 ? 120 : -1, undo_in_s: -1,
+      ...(((window.__mockPreset || {}).rulesRuntime || {})[r.name] || {}) }))),
     "/api/autopid/dtc": () => J(dtcDoc()),
-    "/api/autopid/dtc/db": () => J({ dbs: [] }),
+    /* the code databases (a probe's own list: preset `dtcDb`, 2026-12-11) */
+    "/api/autopid/dtc/db": () => J((window.__mockPreset || {}).dtcDb || { dbs: [], max: 8, sd: false }),
     /* DBC files + signals for the CAN Monitor's decode panel (state.dbcs / state.dbcSignals) */
     "/api/autopid/dbc": () => J({ dbcs: state.dbcs || [], max: 4 }),
     "/api/autopid/dbc/signals": (full) => { const q = new URLSearchParams((full || "").split("?")[1] || ""); const db = q.get("db");
       const items = (state.dbcSignals || []).filter((s) => !db || s.db === db); return J({ total: items.length, items }); },
-    "/api/logger": () => J({ enabled: !!state.loggerRunning, running: !!state.loggerRunning, paused: false, storage_ok: false, file: state.loggerFile, file_rows: 0, files: 0, queued: 0,
+    "/api/logger": () => J({ enabled: !!state.loggerRunning, running: !!state.loggerRunning, paused: false, storage_ok: false,
+      format: (S.data_logger && S.data_logger.values && S.data_logger.values.format) || "sqlite",
+      autopid_log: (S.data_logger && S.data_logger.values && S.data_logger.values.autopid_log) || "off",
+      file: state.loggerFile, file_rows: 0, files: state.loggerFiles || 0, queued: 0,
       written: 0, dropped: 0, errors: 0, rotations: 0,
+      /* what GET /api/logger/export served (store and forward, 2026-11-06) */
+      export: state.loggerExport || { reads: 0, rows: 0, bytes: 0, age_s: -1, cursor: "" },
       can: { enabled: false, file: "", file_rows: 0, files: 0, queued: 0, frames_written: 0, frames_dropped: 0, rotations: 0 },
       salvaged: state.loggerSalvaged || 0, corrupt: state.loggerCorrupt || 0,
       clock: state.clockUnset ? { valid: false, source: "none", steps_this_boot: 0, rotations_by_clock: 0, journal_bytes: 0, journal: "/sd/logs/clock.jsonl" }
@@ -731,7 +1047,13 @@
       { name: "ha_webhook", state: "B", core: -1, prio: 4, stack_hw: 21012, runtime_us: 88012 },
       { name: "wifi", state: "B", core: 0, prio: 23, stack_hw: 1210, runtime_us: 1893201 },
     ] }),
-    "/api/certs": () => J({ sets: [{ name: "homeca", ca: true, cert: false, key: false }] }),
+    /* `dates` (2026-12-08): whether the unit judges a server certificate's
+       dates right now (its clock is set) and the day this firmware's floor
+       is; it follows the clock preset. __mockPreset.certDates replaces it
+       (null = a firmware that does not send it) */
+    "/api/certs": () => { const cd = (window.__mockPreset || {}).certDates;
+      return J({ sets: [{ name: "homeca", ca: true, cert: false, key: false }],
+        ...(cd === null ? {} : { dates: cd || { judged: !state.clockUnset, floor: "2026-12-07" } }) }); },
     /* a probe puts a crash note on this boot's record through
        __mockState.lastRestart.crash, and a crash report into flash through
        __mockState.crashReport = {stored_time, time_valid, firmware, streak,
@@ -764,6 +1086,12 @@
     "/api/scripts": () => J({
       scripts: Object.keys(state.files).filter((p) => p.startsWith("/data/scripts/") && p.endsWith(".be")).map((p) => ({ name: p.slice(14), size: state.files[p].length })),
       dir: "/data/scripts", busy: state.scriptBusy, enabled: !!(S.script_engine && S.script_engine.values.enabled), max_runtime_ms: 10000 }),
+    /* the ECU flash lock, in the brief form the bar on every view asks for (2026-11-30) */
+    "/api/scripts/status": () => {
+      state.flashStatusReads++;
+      if (state.flashLock === null) return J({ error: "mock: no such route" }, 404);
+      return J({ lock: state.flashLock.lock, commit: state.flashLock.commit, running: !!state.flashLock.running });
+    },
     /* the engine's self-description (a subset of the firmware's tables; shapes identical) */
     "/api/scripts/reference": () => J({
       language: "Berry 1.1.0", enabled: !!(S.script_engine && S.script_engine.values.enabled), allow_reflash: false,
@@ -794,6 +1122,18 @@
                             frames_rx: 0, frames_tx: 0, tx_refused: 0, reflash_seen: 0, allow_lan: false, exclusive: !!state.j2534Exclusive,
                             autopid_paused: false, phase: "2 (CAN + ISO15765 channels)" }),
     "/api/uds": () => J(state.uds),
+    /* the motion sensor (2026-12-16). state.imu (a probe's __mockPreset.imu) = what the device holds:
+       live, level state, starts, bend; a measurement moves on by a third with each read unless `moving` */
+    "/api/imu": () => J(imuStatus(true)),
+    "/api/imu/level": (full, method, body) => {
+      const m = state.imu, a = body && body.action;
+      if (!["measure", "cancel", "clear"].includes(a)) return J({ error: "action must be measure, cancel or clear" }, 400);
+      if (!m.live) return J({ error: "the live data is off (setting live)" }, 409);
+      if (a === "measure") { m.before = m.state; m.state = "measuring"; m.progress = 0; m.failed = false; }
+      else if (a === "cancel") { if (m.state === "measuring") m.state = m.before || "none"; }
+      else { m.state = "none"; m.starts = 0; m.bend = false; m.time = 0; }
+      return J(imuStatus(false));
+    },
     "/api/sleep": () => J(sleepStatus()),
     /* the keep-awake button (2026-10-06): both deadlines out to now + minutes where that is
        later, three times per boot; 409 when nothing counts or the three are used */
@@ -801,6 +1141,7 @@
       const minutes = body && typeof body.minutes === "number" ? body.minutes : 10;
       if (minutes < 1 || minutes > 30) return J({ error: "minutes must be 1..30" }, 400);
       const sp = state.sleepPending;
+      if (state.shortWake) { state.shortWake = false; return J(sleepStatus()); }
       if (!sp) return J({ error: "nothing is counting" }, 409);
       if (state.holds >= 3) return J({ error: "hold limit reached" }, 409);
       if (!sp.t0) sp.t0 = Date.now();
@@ -860,6 +1201,94 @@
     const method = ((opts && opts.method) || "GET").toUpperCase();
     const body = opts && typeof opts.body === "string" ? (() => { try { return JSON.parse(opts.body); } catch { return null; } })() : null;
 
+    /* the factory default mode's setup window (2026-12-04): the page and the
+       two setup routes, nothing else (first_setup_http.c, the web server's
+       serve_only gate) */
+    if (state.setup) {
+      const w = state.setup;
+      const open = w.phase === "open" || w.phase === "pending";
+      const doc = () => ({ phase: w.phase, left_s: open ? w.left_s : 0, admin_set: !!w.admin_set,
+        ap_min: 8, ap_max: 63, admin_min: 8, admin_max: 64, error: w.error || "" });
+      if (method === "GET" && path === "/api/auth/state") {
+        return J({ required: true, password_set: !!w.admin_set, authenticated: false, how: "none", min_length: 8, retry_after: 0,
+          mandatory: true, setup: true, ...httpsDoc() });
+      }
+      if (method === "GET" && path === "/api/setup/state") { state.setupReads++; return J(doc()); }
+      if (method === "POST" && path === "/api/setup/passwords") {
+        state.setupPosts.push(body || {});
+        const apw = body && body.ap_password, adm = body && body.admin_password;
+        if (!open) return J({ error: "the setup window is not open" }, 400);
+        if (typeof apw !== "string" || !apw) return J({ error: "a password for the access point is needed" }, 400);
+        if (apw.length < 8) return J({ error: "the access point's password is too short: 8 characters at least" }, 400);
+        if (apw.length > 63) return J({ error: "the access point's password is too long: 63 characters at most" }, 400);
+        if (apw === "@meatpi#") return J({ error: "that is the factory password, which is the same on every WiCAN: choose another" }, 400);
+        if (w.admin_set && adm) return J({ error: "an admin password is stored already: only the access point's password is asked for" }, 400);
+        if (!w.admin_set && (typeof adm !== "string" || !adm)) return J({ error: "an admin password is needed" }, 400);
+        if (!w.admin_set && adm.length < 8) return J({ error: "the admin password is too short: 8 characters at least" }, 400);
+        if (!w.admin_set && adm === "@meatpi#") return J({ error: "that is the factory password, which is the same on every WiCAN: choose another admin password" }, 400);
+        w.phase = "pending"; w.error = "";
+        return J({ ...doc(), ok: true });
+      }
+      if (path.startsWith("/api/")) {
+        state.setupGated++;
+        return J({ error: "this WiCAN is being set up: open its page and set its passwords", setup: true }, 403);
+      }
+    }
+
+    /* the admin password (2026-12-04): the login, the logout, what a client
+       may know before it has logged in, and a new password. The answers are
+       the device's (http_server_manager_login.c) */
+    if (path.startsWith("/api/auth/") && !path.startsWith("/api/auth/token")) {
+      const a = state.auth;
+      if (a === null) return J({ error: "mock: no such route" }, 404);
+      const asked = () => (!!a.required || !!a.mandatory) && a.password != null;
+      const first = () => !!a.mandatory && a.password == null;
+      const keep = () => { try { sessionStorage.setItem("mockAuth", JSON.stringify({ password: a.password, session: a.session, fails: a.fails })); } catch { /* no storage */ } };
+      if (method === "GET" && path === "/api/auth/state") {
+        return J({ required: asked() || first(), password_set: a.password != null, authenticated: !first() && (!asked() || !!a.session),
+          how: first() ? "none" : !asked() ? "open" : a.session ? "session" : "none", min_length: 8, retry_after: 0, mandatory: !!a.mandatory, ...httpsDoc() });
+      }
+      if (method === "POST") state.authPosts.push({ path, body: body || {} });
+      if (method === "POST" && path === "/api/auth/login") {
+        if (first()) return J({ error: "no admin password is set yet: there is nothing to log in to" }, 409);
+        if (!asked()) return J({ error: "the admin password is off: there is nothing to log in to" }, 409);
+        if (!body || typeof body.password !== "string" || !body.password) return J({ error: "{\"password\":\"...\"} is needed" }, 400);
+        if (body.password !== a.password) {
+          /* three in a row cost nothing, then 1 s, 2 s, 4 s ... as the device counts */
+          a.fails++; keep();
+          return J({ error: "wrong password", retry_after: a.fails >= 3 ? Math.min(64, 1 << (a.fails - 3)) : 0 }, 401);
+        }
+        a.session = true; a.fails = 0; keep();
+        return J({ ok: true });
+      }
+      if (method === "POST" && path === "/api/auth/logout") { a.session = false; keep(); return J({ ok: true }); }
+      if (method === "POST" && path === "/api/auth/password") {
+        if (asked() && !a.session) { state.authGated++; return J({ error: "password required" }, 401); }
+        if (asked() && (!body || body.current !== a.password)) return J({ error: "the current password is wrong", retry_after: 0 }, 403);
+        if (!body || typeof body.new !== "string") return J({ error: "{\"current\":\"...\",\"new\":\"...\"} is needed" }, 400);
+        /* an empty "new" removes the password: the device is open then (never where it is mandatory) */
+        if (body.new === "" && a.mandatory) return J({ error: "the admin password is mandatory: it can be changed, not removed" }, 400);
+        if (body.new !== "" && body.new.length < 8) return J({ error: "the password is too short: 8 characters at least" }, 400);
+        const revoked = (state.appTokens || []).length;
+        a.password = body.new === "" ? null : body.new;
+        if (a.password === null) a.session = false;
+        keep();
+        if (state.appTokens) state.appTokens = [];
+        return J({ ok: true, required: asked(), password_set: a.password != null, tokens_revoked: revoked, sessions_ended: 0 });
+      }
+      return J({ error: "mock: no such route" }, 404);
+    }
+    /* a mandatory password that nobody has set yet: nothing answers */
+    if (state.auth && state.auth.mandatory && state.auth.password == null && path.startsWith("/api/")) {
+      state.authGated++;
+      return J({ error: "this WiCAN has no admin password yet: open its page and set one", password_set: false }, 401);
+    }
+    /* while a password is asked for, a request without a login is refused */
+    if (state.auth && (state.auth.required || state.auth.mandatory) && state.auth.password != null && !state.auth.session && path.startsWith("/api/")) {
+      state.authGated++;
+      return J({ error: "password required" }, 401);
+    }
+
     /* the SD card format (2026-10-25): the phrase, then the slot's state decides */
     if (method === "POST" && path === "/api/sdcard/format") {
       const s = state.sd;
@@ -916,7 +1345,13 @@
       /* no force since 2026-11-01 (Ali): the device refuses it, and the
          probe proves the page never sends it */
       if (body && body.force) { state.diagForced = (state.diagForced || 0) + 1; return J({ error: "force is not supported: the chip is written only when the image is newer than its firmware" }, 400); }
+      /* 2026-11-21: only in a start that began with the power coming on */
+      if (((window.__mockPreset && window.__mockPreset.diag) || {}).noPowerOn && !(body && body.any_start)) { state.diagRefused = (state.diagRefused || 0) + 1; return J({ error: "the chip is updated only in a start that began with the power coming on: unplug the adapter, wait one minute and plug it back in", power_cycle: true }, 409); }
       state.diagUpdates = (state.diagUpdates || 0) + 1;
+      /* the job (2026-11-08): one at a time, animated by GET /api/obd_chip */
+      { const d = (window.__mockPreset && window.__mockPreset.diag) || {}; const ms = typeof d.updateMs === "number" ? d.updateMs : 3000;
+        if (state.diagJob && Date.now() - state.diagJob.t0 < ms) return J({ error: "update already running" }, 409);
+        state.diagJob = { t0: Date.now() }; }
       return J({ started: true, source: (body && body.path) || "builtin" }, 202);
     }
     if (method === "POST" && path === "/api/obd_chip/probe") {
@@ -933,13 +1368,14 @@
     }
     if (method === "POST" && path === "/api/can/selftest") {
       const d = (window.__mockPreset && window.__mockPreset.diag) || {};
+      state.diagSelftests = (state.diagSelftests || 0) + 1;
       state.diagSelftest = d.selftestRefusal
         ? { running: false, done: true, pass: false, verdict: d.selftestRefusal, refusal: d.selftestRefusal, bus: { baud_kbps: 0, live: false }, esp_heard: false, reply: "none", rpm: -1, took_ms: 3, steps: [], lines: [] }
         : { running: false, done: true, pass: true, verdict: "PASS: both transceivers see each other", refusal: "", bus: { baud_kbps: 500, live: !!d.live }, esp_heard: true, reply: "ours", rpm: 1726, took_ms: 1880,
             steps: [{ name: "The chip asked, the ESP32 heard", ok: true, ms: 6, detail: "the chip sent 7DF 02 01 0C at 500 kbit/s; the ESP32 received it and acknowledged it" },
                     { name: "The ESP32 answered, the chip read it", ok: true, ms: 9, detail: "the ESP32 sent 7EF 04 41 0C 1A F8; the chip printed it: engine speed 1726 rpm, from the ESP32" },
                     { name: "Bus health and clean-up", ok: true, ms: 120, detail: "0 bus error(s), 0 tx error(s); chip restored, AutoPID resumes" }],
-            lines: ["can    listened 412 ms at 500 kbit/s: silent", "chip   ATTP6     OK", "chip   ATH1      OK", "chip   ATSH 7DF  OK", "chip   ATCAF1    OK", "chip   010C  (sent)", "can    rx 7DF [02 01 0C] after 6 ms", "can    tx 7EF [04 41 0C 1A F8]: queued", "chip   printed: 7EF 04 41 0C 1A F8", "chip   ATPC      OK", "chip   ATD       OK"] };
+            lines: ["can    listened 412 ms at 500 kbit/s: silent", "apid   off the chip for the test (40 ms)", "chip   ATD       OK", "chip   ATE0      OK", "chip   ATTP6     OK", "chip   ATH1      OK", "chip   ATSH 7DF  OK", "chip   ATCAF1    OK", "chip   010C  (sent)", "can    rx 7DF [02 01 0C] after 6 ms", "can    tx 7EF [04 41 0C 1A F8]: queued", "chip   printed: 7EF 04 41 0C 1A F8", "chip   ATPC      OK", "chip   ATD       OK"] };
       return J({ started: true }, 202);
     }
 
@@ -986,11 +1422,17 @@
          profile's requests in the body the job confirms it by the profile
          (phase "probe", no rows), without them it fails as before */
       if (state.scan.status === "running") return J({ error: "scan running" }, 409);
+      /* the preset `detect: "refused"` (2026-11-27): the bus guard refuses the job at
+         the door, as it does for a CAN protocol pinned by the setting on a bus that
+         runs at the other bit rate. Nothing is asked: 409 with its sentence */
+      if (state.detect === "refused") return J({ error: "the vehicle bus runs at 250 kbit/s and the protocol setting 6 transmits at 500: nothing is transmitted (set the protocol to Automatic)" }, 409);
       const probe = body && typeof body === "object" ? body : {};
       const probeCmds = Array.isArray(probe.cmds) ? probe.cmds.length : 0;
       const nothingStd = state.detect === "profileonly";
       state.scanProbe = { profile: String(probe.profile || ""), name: String(probe.name || ""), cmds: probeCmds,
-        answered: probeCmds ? String(typeof probe.cmds[0] === "object" ? probe.cmds[0].cmd : probe.cmds[0]) : "" };
+        answered: probeCmds ? String(typeof probe.cmds[0] === "object" ? probe.cmds[0].cmd : probe.cmds[0]) : "",
+        /* the requests as the page sent them (2026-11-10: which three of the profile's it picks) */
+        list: probeCmds ? probe.cmds.map((c) => (typeof c === "object" ? { cmd: String(c.cmd), init: String(c.init || "") } : String(c))) : [] };
       state.scan = { status: "running", phase: "protocol", found: 0 };
       if (nothingStd && !probeCmds) {
         setTimeout(() => { state.scan = { status: "failed", phase: "idle", found: 0, error: "no ECU response (ignition on?)", stored: !!state.scanStored }; }, 1600);
@@ -1063,7 +1505,19 @@
         return T("", 204);
       }
     }
-    if (method === "PUT" && path === "/api/autopid/config") { state.autopidCfg = body || state.autopidCfg; return J({ ok: true }); }
+    if (method === "PUT" && path === "/api/autopid/config") {
+      /* as the firmware (2026-11-11): a row that is switched on with a protocol preset or a link word in its request
+         or init is refused, the OBD chip stores those every time they are sent; a row that is switched off may keep it */
+      for (const p of (body && body.pids) || []) {
+        const word = storesWord(p.cmd) || storesWord(p.init);
+        if (word && p.enabled !== false) return J({ error: "pid " + p.name + ": " + word + " is stored by the OBD chip; use the row's Bus" }, 400);
+      }
+      /* as the firmware (autopid_config.c; in the mock since 2026-11-23): a filter whose frame_id is not a number from 1 up
+         refuses the whole table, named by its position alone */
+      const noId = ((body && body.filters) || []).findIndex((f) => typeof f.frame_id !== "number" || !(Math.trunc(f.frame_id) >= 1));
+      if (noId >= 0) return J({ error: "filter " + noId + ": frame_id required" }, 400);
+      state.autopidCfg = body || state.autopidCfg; return J({ ok: true });
+    }
     const q = new URLSearchParams((full || "").split("?")[1] || "");
     if (method === "POST" && path === "/api/autopid/dbc") { const n = q.get("name") || "dbc"; state.dbcs = [...(state.dbcs || []), { name: n, messages: 1, signals: 1, bytes: String((opts && opts.body) || "").length }]; return J({ ok: true, name: n, messages: 1, signals: 1 }); }
     if (method === "POST" && path === "/api/fs/mkdir") { const p = q.get("path"); if (!p) return J({ error: "invalid path" }, 400); state.dirs.add(p); return J({ ok: true }); }   /* query string, like the firmware */
@@ -1079,6 +1533,19 @@
     if (method === "DELETE" && path === "/api/restart/report") {
       state.crashReport = null; state.crashReportClears = (state.crashReportClears || 0) + 1;
       return J({ cleared: true });
+    }
+    /* an app token revoked by name (2026-11-29, issue #1106): the firmware's
+       answers, 200 / 400 / 404, and whatever a probe makes it refuse with */
+    if (method === "DELETE" && path === "/api/auth/token") {
+      state.appTokenDeletes.push((full || "").split("?")[1] || "");
+      if (state.appTokens === null) return J({ error: "mock: no such route" }, 404);
+      if (state.appTokenRefuse) return J({ error: state.appTokenRefuse.error }, state.appTokenRefuse.status);
+      const n = q.get("name") || "";
+      if (!n) return J({ error: "?name=<the token's name>" }, 400);
+      const i = state.appTokens.findIndex((t) => t.name === n);
+      if (i < 0) return J({ error: "no token of that name" }, 404);
+      state.appTokens.splice(i, 1);
+      return J({ ok: true });
     }
     if (method === "DELETE" && path === "/api/fs/file") {
       const p = q.get("path") || "";
@@ -1103,6 +1570,16 @@
       return /syntax/.test((body && body.src) || "") ? J({ ok: false, error: "syntax_error: string:2: unexpected symbol near 'end'\n" }) : J({ ok: true });
     }
     if (method === "POST" && path === "/api/scripts/stop") { state.stops++; return J({ ok: true }); }
+    /* leave a failed (or restart-interrupted) flash's lock: the firmware's answers */
+    if (method === "POST" && path === "/api/scripts/release") {
+      state.flashReleases.push(body);
+      if (!(body && body.ack === true)) return J({ ok: false, error: "{\"ack\": true} confirms the ECU may not start" }, 400);
+      const st = state.flashLock ? state.flashLock.lock : "idle";
+      if (st !== "failed" && st !== "recovery") return J({ ok: false, error: "nothing to release (a running flash is never released)" }, 409);
+      state.flashLock = { lock: "idle", commit: "", running: false };
+      if (state.flashReleaseKept) return J({ ok: true, record_kept: true, note: "released for this start; the record could not be erased (ESP_ERR_NVS_NOT_ENOUGH_SPACE), so the next start locks again" });
+      return J({ ok: true });
+    }
     if (method === "GET" && path === "/api/logger/export") {
       /* the params stream: 120 points, 30 s apart, for the requested name, NDJSON or CSV rows */
       const fmt = S.data_logger && S.data_logger.values.format;
@@ -1117,6 +1594,17 @@
       return T(out + JSON.stringify({ _cursor: "0:0", more: false }) + "\n");
     }
     if (method === "POST" && path === "/api/logger/gate") { state.gateCalls++; return J({ ok: true }); }
+    /* the GPS track (2026-11-06): a three-point GPX document with the device's trailer */
+    if (method === "GET" && path === "/api/logger/gpx") {
+      const fmt = (S.data_logger && S.data_logger.values && S.data_logger.values.format) || "sqlite";
+      if (fmt !== "jsonl" && fmt !== "csv") return T("params stream is not jsonl or csv", 400);
+      const pts = [[-25.344400, 131.036900, 88.8], [-25.344900, 131.037400, 89.1], [-25.345600, 131.038200, 89.5]];
+      const body = '<?xml version="1.0" encoding="UTF-8"?>\n<gpx version="1.1" creator="WiCAN PRO" xmlns="http://www.topografix.com/GPX/1/1">\n'
+        + "<metadata><name>WiCAN track</name><time>2026-11-06T03:00:00.000Z</time></metadata>\n<trk><name>WiCAN track</name>\n<trkseg>\n"
+        + pts.map((p, i) => '<trkpt lat="' + p[0].toFixed(6) + '" lon="' + p[1].toFixed(6) + '"><ele>' + p[2].toFixed(1) + "</ele><time>2026-11-06T03:00:0" + i + ".000Z</time><extensions><speed>17.10</speed><course>270.5</course><sat>7</sat></extensions></trkpt>\n").join("")
+        + '</trkseg>\n</trk>\n</gpx>\n<!-- cursor="1793930400:4120" more="false" points="3" -->\n';
+      return T(body);
+    }
     if (method === "GET" && path === "/api/fs/download") {
       const p = q.get("path");
       /* the clock journal (2026-10-13): the legacy JSON-lines file and the ASC file were open when the clock
@@ -1139,7 +1627,11 @@
     }
     if (method === "POST" && path === "/api/autopid/group") { if (body && typeof body.enabled === "boolean") state.groupOn = body.enabled; return J({ ok: true }); }
     if (method === "POST" && path === "/api/settings/submit") return J({ reboot: false });
-    if (method === "POST" && path === "/api/restart") { Object.values(S).forEach((x) => { x.pending = false; }); return J({ ok: true }); }
+    if (method === "POST" && path === "/api/restart") {
+      /* refused while the chip's firmware is written (2026-11-21): 409, and nothing restarts */
+      const dj = state.diagJob, dms = (((window.__mockPreset && window.__mockPreset.diag) || {}).updateMs) || 3000;
+      if (dj && Date.now() - dj.t0 < dms) { state.restartsRefused = (state.restartsRefused || 0) + 1; return J({ error: "not now: the OBD chip's firmware is being updated. Try again in a minute" }, 409); }
+      state.restarts = (state.restarts || 0) + 1; Object.values(S).forEach((x) => { x.pending = false; }); return J({ ok: true }); }
     if (method === "POST" && path === "/api/faults/clear") { S.__faults = []; return J({ cleared: true }); }
     if (method === "POST" && path === "/api/vpn/keygen") return J({ public_key: "MockPubKey000000000000000000000000000000000=" });
     if (method === "POST" && path === "/api/autopid/dtc/scan") return J({ started: true }, 202);
@@ -1157,12 +1649,35 @@
       if (!d) return J({ error: "unknown destination" }, 404);
       return J({ ok: d.name !== "cloud", status: d.type === "mqtt" ? 0 : (d.name === "cloud" ? 503 : 200), elapsed_ms: 87, error: d.name === "cloud" ? "http=503" : "" });
     }
+    if (method === "POST" && path === "/api/autopid/test" && body && body.filter) {
+      /* a CAN filter (2026-11-14): one monitor window for its frame, as the firmware
+         answers it. __mockPreset.filterTest = "silent" plays a car that does not send
+         the frame (probe_can_filters.mjs) */
+      state.lastTest = body;
+      const f = body.filter, id = Number(f.frame_id) || 0, prm = Array.isArray(f.parameters) ? f.parameters : [];
+      if (id < 1 || id > 0x1FFFFFFF) return J({ error: "filter: frame_id 1 to 0x1FFFFFFF required" }, 400);
+      const hex = id.toString(16).toUpperCase().padStart(id > 0x7FF ? 8 : 3, "0");
+      /* a 29-bit ID on the mock's 11-bit car: the chip to the 29-bit protocol for the window and back */
+      const wide = id > 0x7FF;
+      const head = "> ATH1\n< OK\n" + (wide ? "> ATTP7\n< OK\n" : "") + "> ATCRA" + hex + "\n< OK\n> ATCAF0\n< OK\n> ATMA\n",
+        tail = "> ATCAF1\n< OK\n> ATCRA\n< OK\n" + (wide ? "> ATTP6\n< OK\n" : "");
+      if ((window.__mockPreset || {}).filterTest === "silent")
+        return J({ ok: false, elapsed_ms: 0, error: "no frame with this CAN ID in the listen time", values: prm.map(() => null),
+          transcript: head + tail + "! no frame with CAN ID " + id.toString(16).toUpperCase() + " in " + (f.monitor_ms || 1000) + " ms\n" });
+      const data = "02 1E 02 1F 0B 7C 4E 20";   /* [B4:B5]/98 reads 30 */
+      return J({ ok: true, elapsed_ms: 38.4, transcript: head + "< " + hex + " " + data + "\n" + tail, payload: data, values: prm.map((p, i) => (i === 0 ? 30 : i)) });
+    }
     if (method === "POST" && path === "/api/autopid/test") {
       // 2026-09-16 shape: one shot decodes every expression; "transcript"
       // lists each exchange as the firmware ran it (type init, PID init,
       // ATCRA, request, ATCRA off)
       const expr = body && body.expression;
       const exprs = body && Array.isArray(body.expressions) ? body.expressions : null;
+      state.lastTest = body;   // what the page asked for (the row's bus rides here, probe_row_bus.mjs)
+      /* as the firmware (2026-11-11): the type's init is held, a PID of that type on the car's OBD protocol is not asked */
+      const heldNow = state.held || HELD_AT_BOOT, initKey = ((body && body.type) || "") + "_init";
+      if (heldNow[initKey] && !(body && body.bus && body.bus !== "obd") && !/^PGN:/i.test((body && body.cmd) || ""))
+        return J({ error: initKey + " holds " + heldNow[initKey] + ", which the OBD chip stores every time it is sent: PIDs of this type on the car's OBD protocol are not asked. Take it out of the init, or choose the PID's Bus" }, 409);
       const raw = "7EC 10 27 62 01 01 FF F7 E7\n7EC 21 FF 84 84 84 84 84 84";
       const sent = [];
       for (const chain of [body && body.init]) for (const c of String(chain || "").split(";")) if (c.trim()) sent.push(c.trim());
@@ -1171,7 +1686,21 @@
         "> " + ((body && body.cmd) || "") + "\n< " + raw.replace(/\n/g, " ") + "\n" +
         (body && body.rxheader ? "> ATCRA\n< OK\n" : "");
       const rnd = () => Math.round(Math.random() * 900) / 10;
-      return J({ ok: true, raw, elapsed_ms: 42, transcript, payload: "62 01 01 FF F7 E7 FF 84 84 84 84 84 84",
+      /* a reply longer than a PID reads (2026-12-02, issue #1114): `cut` with the firmware's
+         sentence, the values in front of the cut and null behind it. __mockPreset.testCut
+         plays it (probe_test_cut.mjs): true = longer than a PID reads, "early" = a reply
+         the chip ended behind its second frame */
+      if ((window.__mockPreset || {}).testCut === "early")
+        return J({ ok: true, raw, elapsed_ms: 131.2, transcript, payload: "11 E3 62 01 23 65 53 F1 21 00 65 53 FF 10 65 54", cut: true,
+          note: "the reply ended early: 13 of 483 bytes came (the next frame did not come within the OBD chip's wait: ATST in the row's init sets it, ATAT0 keeps it from shrinking)",
+          values: exprs ? exprs.map((e, i) => (i === 0 ? 1700000000 : null)) : undefined });
+      if ((window.__mockPreset || {}).testCut) {
+        const long = Array.from({ length: 1280 }, (_, i) => (i & 0xFF).toString(16).toUpperCase().padStart(2, "0")).join(" ");
+        return J({ ok: true, raw, elapsed_ms: 310.5, transcript, payload: long, cut: true,
+          note: "the reply is longer than a row reads (1280 bytes, 160 frames of 8): what is behind B1279 is not read",
+          values: exprs ? exprs.map((e, i) => (i === 0 ? 1700000000 : null)) : undefined });
+      }
+      return J({ ok: true, raw, elapsed_ms: 42, transcript, cut: false, payload: "62 01 01 FF F7 E7 FF 84 84 84 84 84 84",
         value: expr ? rnd() : undefined, values: exprs ? exprs.map(() => rnd()) : undefined });
     }
     if (method === "POST" && path === "/api/usb/acm/cmd") {
@@ -1209,7 +1738,14 @@
       { ssid: "CafeFree", rssi: -70, auth_mode: "OPEN", channel: 6, bssid: "aa:bb:cc:00:00:04" },
     ] });
     if (path === "/api/settings/backup") return T("{\"mock\":true}");
-    if (path === "/api/settings/factory_reset") return J({ ok: true });
+    /* the factory reset (api_http.c): the confirm word, and "full" (2026-12-04)
+       as a boolean or not at all; factoryResets keeps every body sent */
+    if (path === "/api/settings/factory_reset") {
+      (state.factoryResets = state.factoryResets || []).push(body);
+      if (!body || body.confirm !== "factory-reset") return J({ error: "confirmation required: {\"confirm\":\"factory-reset\"}" }, 400);
+      if (body.full !== undefined && typeof body.full !== "boolean") return J({ error: "full is true or false" }, 400);
+      return J({ reboot: true, full: body.full === true });
+    }
 
     /* the configuration backup (issue #979): GETs answer from the preset state,
        the mutations stage, unlock, restore (a restart follows), refresh */
@@ -1251,14 +1787,48 @@
     if (m) {
       const c = m[1];
       if (!S[c]) return J({ error: "unknown component" }, 404);
-      if (method === "PUT") { state.puts = (state.puts || 0) + 1; S[c].values = { ...body }; S[c].pending = true; return J({ changed: true }); }
-      return J({ ...S[c].values, degraded: false, pending_reboot: false });
+      /* what the device hides since 2026-12-03 without a name that says so (api_http_util.c SECRET_KEYS): served as
+         "" (the passkey, a number, as null); the same value sent back keeps the stored one; a key left out of the
+         save takes its default, as every key does on the device (a full replace) */
+      const HIDDEN = { ble_manager: { passkey: 123456 }, espnetlink: { sim_pin: "" }, ha_webhooks: { url: "", url2: "" } }[c] || {};
+      if (method === "PUT") {
+        const next = { ...body };
+        for (const k of Object.keys(HIDDEN)) {
+          if (!(k in next)) next[k] = HIDDEN[k];
+          else if (next[k] === "" || next[k] === null) next[k] = S[c].values[k];
+        }
+        /* the device's own rule (ble_manager on_validate, 2026-12-04): Bluetooth on with the factory passkey */
+        if (c === "ble_manager" && next.enabled && next.passkey === 123456) {
+          state.bleKeyRefused = (state.bleKeyRefused || 0) + 1;
+          return J({ error: "Bluetooth needs a passkey of your own: 123456 is the factory passkey, choose another 6-digit number" }, 400);
+        }
+        state.puts = (state.puts || 0) + 1; state.lastPut = { component: c, body: { ...body } }; S[c].values = next; S[c].pending = true; return J({ changed: true });
+      }
+      const served = { ...S[c].values };
+      for (const k of Object.keys(HIDDEN)) if (k in served) served[k] = typeof served[k] === "number" ? null : "";
+      return J({ ...served, degraded: false, pending_reboot: false });
     }
 
     /* a probe presets window.__mockPreset.profiles = [cars...] to serve its own published list (2026-10-27, the passive-filters probe) */
     if (path.endsWith("/vehicle_profiles.json") && Array.isArray((window.__mockPreset || {}).profiles)) return J({ cars: window.__mockPreset.profiles });
     /* the Leaf ZE1 (2018-) heads the list (2026-10-27): the first published profile with passive CAN filters, two of its PIDs, its three filters as published */
     if (path.endsWith("/vehicle_profiles.json")) return J({"cars": [{"car_model": "Nissan: Leaf ZE1 (2018-)", "init": "ATSP6;ATST96;ATFCSH79B;ATFCSD300000;ATFCSM1;", "pids": [{"pid": "21018", "parameters": [{"name": "SOC", "expression": "[B39:B41]/10000", "unit": "%", "class": "battery"}, {"name": "HV_V", "expression": "[B22:B23]/100", "unit": "V", "class": "voltage"}, {"name": "HV_A", "expression": "[S4:S7]/1024", "unit": "A", "class": "current"}, {"name": "LV_V", "expression": "B11*0.08", "unit": "V", "class": "voltage"}, {"name": "BATT_CAPACITY", "expression": "[B36:B38]/10000", "unit": "Ah", "class": "none"}]}, {"pid": "2161", "parameters": [{"name": "SOH", "expression": "[B6:B7]/100", "unit": "%", "class": "none"}]}], "filters": [{"frame_id": "0x284", "monitor_ms": 500, "parameters": [{"name": "SPEED", "expression": "[B4:B5]/98", "unit": "km/h", "class": "speed"}]}, {"frame_id": "0x1DA", "monitor_ms": 500, "parameters": [{"name": "DM_F_RPM", "expression": "[S4:S5]/2", "unit": "rpm", "class": "none", "min": "-10100", "max": "10100"}]}, {"frame_id": "0x5C5", "monitor_ms": 500, "parameters": [{"name": "ODOMETER", "expression": "[B1:B3]", "class": "distance", "unit": "km", "min": "0"}]}]}, {"car_model": "AAA: Generic", "init": "ATSP6;", "pids": [{"pid": "010C1", "parameters": [{"name": "EngineRPM", "expression": "[B3:B4]*0.25", "unit": "RPM", "class": "frequency"}]}, {"pid": "010D1", "parameters": [{"name": "VehicleSpeed", "expression": "B3", "unit": "km/h", "class": "speed"}]}, {"pid": "01051", "parameters": [{"name": "Coolant", "expression": "B3-40", "unit": "°C", "class": "temperature"}]}, {"pid": "012F1", "parameters": [{"name": "FuelLevel", "expression": "B3/2.55", "unit": "%", "class": "none"}]}, {"pid": "010F1", "parameters": [{"name": "IntakeAirTemp", "expression": "B3-40", "unit": "°C", "class": "temperature"}]}, {"pid": "01111", "parameters": [{"name": "Throttle", "expression": "B3/2.55", "unit": "%", "class": "none"}]}, {"pid": "01101", "parameters": [{"name": "MAF", "expression": "[B3:B4]*0.01", "unit": "g/s", "class": "none"}]}, {"pid": "010A1", "parameters": [{"name": "FuelPressure", "expression": "B3*3", "unit": "kPa", "class": "pressure"}]}, {"pid": "01061", "parameters": [{"name": "ShortTermFuelTrim", "expression": "(B3/1.28)-100", "unit": "%", "class": "none"}]}, {"pid": "01A61", "parameters": [{"name": "Odometer", "expression": "[B3:B6]", "unit": "km", "class": "distance"}]}]}, {"car_model": "Hyundai: Ioniq2017", "init": "ATSP6;ATSH7E4;ATST96;", "pids": [{"pid": "21057", "parameters": [{"name": "SOC_DISPLAY", "expression": "B39/2", "unit": "%", "class": "battery"}, {"name": "SOH", "expression": "[B33:B34]/10", "unit": "%", "class": ""}]}, {"pid": "2101", "parameters": [{"name": "SOC_BMS", "expression": "B09/2", "unit": "%", "class": "battery"}, {"name": "Charger_Connected", "expression": "B14:5", "unit": "", "class": ""}, {"name": "Charging", "expression": "B14:7", "unit": "", "class": ""}, {"name": "HV_Charger_Connected", "expression": "B14:6", "unit": "", "class": ""}]}]}, {"car_model": "Kia/Hyundai: Niro/Soul/Kona", "init": "ATST96;", "pids": [{"pid_init": "ATSH7E4;", "pid": "2201019", "parameters": [{"name": "SOC_BMS", "expression": "B10/2", "unit": "%", "class": "battery"}, {"name": "Max_REGEN", "expression": "[B11:B12]/100", "unit": "kW", "class": "power"}, {"name": "Max_Power", "expression": "[B13:B14]/100", "unit": "kW", "class": "power"}, {"name": "Batt_Current", "expression": "(65536-([B17:B18]))/10", "unit": "A", "class": "current"}, {"name": "HV_Volts", "expression": "[B19:B20]/10", "unit": "V", "class": "voltage"}, {"name": "HV_Power", "expression": "([B19:B20]/10)*((65536-([B17:B18]))/10)", "unit": "W", "class": "power"}, {"name": "Batt_MaxT", "expression": "B21", "unit": "°C", "class": "temperature"}, {"name": "Batt_MinT", "expression": "B22", "unit": "°C", "class": "temperature"}, {"name": "Batt_Temp_1", "expression": "B23", "unit": "°C", "class": "temperature"}, {"name": "Batt_Temp_2", "expression": "B25", "unit": "°C", "class": "temperature"}, {"name": "Batt_Temp_3", "expression": "B26", "unit": "°C", "class": "temperature"}, {"name": "Batt_Temp_4", "expression": "B27", "unit": "°C", "class": "temperature"}, {"name": "Batt_InletT", "expression": "B30", "unit": "°C", "class": "temperature"}, {"name": "Max_Cell_V", "expression": "B31/50", "unit": "V", "class": "voltage"}, {"name": "Max_Cell_V_No", "expression": "B33", "unit": "none", "class": "none"}, {"name": "Min_Cell_V", "expression": "B34/50", "unit": "V", "class": "voltage"}, {"name": "Min_Cell_V_No", "expression": "B35", "unit": "none", "class": "none"}, {"name": "Aux_Batt_Volts", "expression": "B38*0.1", "unit": "V", "class": "voltage"}]}, {"pid_init": "ATSH7E4;", "pid": "2201057", "parameters": [{"name": "SOH", "expression": "[B34:B35]/10", "unit": "%", "class": "battery"}, {"name": "SOC_D", "expression": "B41/2", "unit": "%", "class": "battery"}, {"name": "Min_Cell_Det_No", "expression": "B39", "unit": "none", "class": "none"}, {"name": "Max_Cell_Det_No", "expression": "B36", "unit": "none", "class": "none"}, {"name": "Min_Cell_Det", "expression": "[B37:B38]/10", "unit": "%", "class": "battery"}]}, {"pid_init": "ATSH7E2;", "pid": "21014", "parameters": [{"name": "GearSelector_Raw", "expression": "B10", "unit": "none", "class": "none"}, {"name": "Speed_Vehicle", "expression": "[B19:B20]/100", "unit": "%", "class": "battery"}, {"name": "Car_Ready", "expression": "B26:3", "unit": "none", "class": "none"}, {"name": "Car_ParkBreak", "expression": "B26:5", "unit": "none", "class": "none"}]}]}]});
+    /* the public list's parameter names (2026-12-15, the Share dialog): the names' shape and
+       the entries used here are the published ones, not all 346 of them. A probe serves its
+       own with __mockPreset.params, and null there = a browser without the internet */
+    if (path.endsWith("/.vehicle_profiles/params.json")) {
+      const own = (window.__mockPreset || {}).params;
+      if (own === null) throw new TypeError("Failed to fetch");
+      if (own) return J(own);
+      const e = (description, unit, cls, min, max) => ({ description, settings: { unit, class: cls, ...(min != null ? { min } : {}), ...(max != null ? { max } : {}) } });
+      const o = { HV_A: e("High Voltage Current", "A", "current"), HV_AH_CHARGED: e("Cumulative Charge Current", "Ah", "none", "0", "1000000"), HV_C_DIFF: e("Battery Cell Voltage Deviation", "V", "battery", "0", "4") };
+      for (let i = 1; i <= 192; i++) { const n = String(i).padStart(3, "0"); o["HV_C_V_" + n] = e("Cell Voltage " + n, "V", "battery", "0", "10"); }
+      Object.assign(o, { HV_C_V_MAX: e("HV Battery Highest cell voltage", "V", "voltage"), HV_C_V_MIN: e("HV Battery Lowest cell voltage", "V", "voltage") });
+      for (let i = 1; i <= 35; i++) o["HV_T_" + i] = e("HV Battery Temperature " + i, "\u00b0C", "temperature");
+      Object.assign(o, { HV_V: e("High Voltage Voltage", "V", "voltage"), HV_W: e("High Voltage Power in watts", "W", "power"), KWH_CHARGED: e("Total kWh Charged (Cumulative Energy Charged)", "kWh", "energy", "0", "1000000"), LV_V: e("12V Battery Voltage", "V", "voltage"),
+        SOC: e("State Of Charge", "%", "battery", "0", "100"), SOH: e("EV Battery State of Health", "%", "none", "0", "105"), SPEED: e("Vehicle Speed", "km/h", "speed") });
+      return J(o);
+    }
     /* the release notes on the release server (2026-11-02): the page fetches the
        snapshot's notes_url itself; the shim answers any notes file under that tree */
     if (path.startsWith("/meatpiHQ/meatpi-devices/main/") && path.endsWith(".md")) return T(FW_NOTES);
@@ -1298,7 +1868,15 @@
       return state.linkAnswers ? Promise.resolve({ ok: false, status: 0, type: "opaque", headers: { get: () => null }, json: async () => { throw new TypeError("opaque"); }, text: async () => "" })
         : Promise.reject(new TypeError("mock: " + u + " is out of reach"));
     }
+    /* asked without following a redirect: only the page's look for a unit that sends it on to https does that */
+    if (opts && opts.redirect === "manual") state.manualAsks++;
     if (state.offline) return Promise.reject(new TypeError("mock: the page's origin is out of reach"));
+    if (state.https && state.https.sent_on) {
+      state.sentOnAsks++;
+      return opts && opts.redirect === "manual"
+        ? Promise.resolve({ ok: false, status: 0, type: "opaqueredirect", headers: { get: () => null }, json: async () => { throw new TypeError("opaque"); }, text: async () => "" })
+        : Promise.reject(new TypeError("mock: sent on to https, where a page in clear may not follow"));
+    }
     const path = u.startsWith("http") ? new URL(u).pathname + (new URL(u).search || "") : u;
     const clean = path.split("?")[0];
     return Promise.resolve(handle(clean, opts, path));
