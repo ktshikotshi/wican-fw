@@ -28,9 +28,15 @@ static const char *TAG = "main";
  * tools/release.json names. With a second line a spare key is trusted too,
  * so a lost or leaked release key can be dropped by the next release. The
  * terminating NULL stays. */
+/* fork (ktshikotshi/wican-fw): NO release key. Upstream trusts MeatPi's
+ * release key here (digest 51897d23261c8a434cc5d9ef7e9fd048066f26db3ced34ec
+ * cff49a58da1fc0d6), which makes a unit refuse every unsigned image, this
+ * fork's own builds included. With the table empty ota_manager checks no
+ * signature, exactly as every build before 2026-12-04, so a fork build
+ * installs by Manual update without Developer mode. Put the line back to
+ * restore upstream's signed-only rule. */
 static const char *const RELEASE_KEY_DIGESTS[] =
 {
-    "51897d23261c8a434cc5d9ef7e9fd048066f26db3ced34eccff49a58da1fc0d6",
     NULL,
 };
 
