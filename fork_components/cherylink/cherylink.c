@@ -998,7 +998,11 @@ static esp_err_t route_get(httpd_req_t *req)
     }
     esp_err_t err = ESP_ERR_NOT_FOUND;
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    if (s_engine.trip_open && (uint32_t)s_engine.trip.start == start)
+    /* the page has start as JSON prints it (%.0f, rounded); route files
+     * are named by the truncated epoch, so either may name this drive */
+    if (s_engine.trip_open &&
+        ((uint32_t)s_engine.trip.start == start ||
+         (uint32_t)lround(s_engine.trip.start) == start))
     {
         r.n = s_engine.route_n <= CL_ROUTE_MAX ? s_engine.route_n : 0;
         for (size_t i = 0; i < r.n; i++)
@@ -1012,6 +1016,12 @@ static esp_err_t route_get(httpd_req_t *req)
     if (err != ESP_OK && start > 0)
     {
         err = flash_jobs_run(job_route_read, &r);
+        if (err == ESP_ERR_NOT_FOUND && start > 1)
+        {
+            /* start x.5 or later: the page rounded up, the file is start-1 */
+            r.start = start - 1;
+            err = flash_jobs_run(job_route_read, &r);
+        }
     }
     if (err != ESP_OK)
     {
